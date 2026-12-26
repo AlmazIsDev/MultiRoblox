@@ -5,18 +5,17 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-// MultiRoblox Controller
-// One window, one button. Each press launches another Roblox client, so you
-// can run as many instances as you want. It holds Roblox's singleton kernel
-// objects for the app's lifetime, which is what allows more than one client
-// to stay open at the same time.
+// MultiRoblox Controller — launch, monitor and close many Roblox clients,
+// with a per-account launcher (login / password / .ROBLOSECURITY cookie).
 internal sealed class ControllerForm : Form
 {
     private Mutex _singletonMutex;
@@ -24,32 +23,42 @@ internal sealed class ControllerForm : Form
     private bool _guardActive;
     private int _launchCount;
 
+    // pid -> nickname shown for that client
+    private readonly Dictionary<int, string> _nickByPid =
+        new Dictionary<int, string>();
+    // pid -> expanded (details visible) in the client list
+    private readonly HashSet<int> _expandedPids = new HashSet<int>();
+    // true while the "Launch All" batch is running
+    private bool _batchRunning;
+
     private readonly Label _countLabel = new Label();
     private readonly Label _guardLabel = new Label();
     private readonly Label _versionLabel = new Label();
-    private readonly Label _instancesHeading = new Label();
-    private readonly Label _activityHeading = new Label();
+    private readonly ComboBox _accountPicker = new ComboBox();
     private readonly ListView _clientList = new ListView();
     private readonly TextBox _log = new TextBox();
     private readonly Button _launchButton = new Button();
+    private readonly Button _launchAllButton = new Button();
     private readonly Button _stopButton = new Button();
+    private readonly Button _accountsButton = new Button();
+    private readonly Button _settingsButton = new Button();
     private readonly CheckBox _topMost = new CheckBox();
     private readonly LinkLabel _playerLink = new LinkLabel();
-    private readonly Panel _header = new Panel();
-    private readonly Panel _statusBar = new Panel();
+    private readonly Panel _topBar = new Panel();
+    private readonly ContextMenu _rowMenu = new ContextMenu();
     private readonly System.Windows.Forms.Timer _timer =
         new System.Windows.Forms.Timer();
 
     private static readonly Color BackColorDark = Color.FromArgb(14, 16, 22);
-    private static readonly Color PanelColor = Color.FromArgb(28, 32, 42);
-    private static readonly Color PanelElevated = Color.FromArgb(36, 41, 54);
+    private static readonly Color PanelColor = Color.FromArgb(26, 30, 40);
+    private static readonly Color PanelElevated = Color.FromArgb(34, 39, 52);
     private static readonly Color AccentColor = Color.FromArgb(56, 152, 255);
     private static readonly Color AccentColor2 = Color.FromArgb(110, 188, 255);
     private static readonly Color TextColor = Color.FromArgb(236, 239, 246);
     private static readonly Color MutedColor = Color.FromArgb(138, 146, 164);
     private static readonly Color GoodColor = Color.FromArgb(72, 210, 140);
     private static readonly Color BadColor = Color.FromArgb(240, 110, 120);
-    private static readonly Color BorderColor = Color.FromArgb(52, 58, 74);
+    private static readonly Color BorderColor = Color.FromArgb(46, 52, 66);
 
     public ControllerForm()
     {
@@ -62,57 +71,164 @@ internal sealed class ControllerForm : Form
         {
         }
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(560, 640);
-        MinimumSize = new Size(500, 580);
+        ClientSize = new Size(720, 660);
+        MinimumSize = new Size(560, 480);
         BackColor = BackColorDark;
         ForeColor = TextColor;
-        Font = new Font("Segoe UI Semibold", 9.25f);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        Font = new Font("Segoe UI", 9.25f);
         DoubleBuffered = true;
-        Padding = new Padding(0);
 
-        // Soft header band
-        _header.Location = new Point(0, 0);
-        _header.Size = new Size(ClientSize.Width, 108);
-        _header.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        _header.BackColor = Color.FromArgb(18, 22, 32);
-        _header.Paint += new PaintEventHandler(OnHeaderPaint);
-        Controls.Add(_header);
+        BuildTopBar();
+
+        _clientList.View = View.Details;
+        _clientList.FullRowSelect = true;
+        _clientList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        _clientList.Dock = DockStyle.Fill;
+        _clientList.Padding = new Padding(24, 8, 24, 0);
+        _clientList.BackColor = BackColorDark;
+        _clientList.ForeColor = TextColor;
+        _clientList.BorderStyle = BorderStyle.None;
+        _clientList.Font = new Font("Segoe UI", 9.5f);
+        _clientList.OwnerDraw = true;
+        _clientList.DrawColumnHeader += OnDrawColumnHeader;
+        _clientList.DrawItem += OnDrawItem;
+        _clientList.DrawSubItem += OnDrawSubItem;
+        _clientList.Columns.Add("", 30);
+        _clientList.Columns.Add("Account", 250);
+        _clientList.Columns.Add("PID", 70);
+        _clientList.Columns.Add("Type", 80);
+        _clientList.Columns.Add("Uptime", 90);
+        _clientList.MouseDoubleClick += OnListDoubleClick;
+        _clientList.MouseDown += OnListMouseDown;
+        Controls.Add(_clientList);
+
+        Panel listPad = new Panel();
+        listPad.Dock = DockStyle.Fill;
+        listPad.Padding = new Padding(24, 8, 24, 0);
+        listPad.BackColor = BackColorDark;
+        listPad.Controls.Add(_clientList);
+        _clientList.Dock = DockStyle.Fill;
+        Controls.Remove(_clientList);
+        listPad.Controls.Add(_clientList);
+
+        _log.Multiline = true;
+        _log.ReadOnly = true;
+        _log.ScrollBars = ScrollBars.Vertical;
+        _log.BorderStyle = BorderStyle.None;
+        _log.Dock = DockStyle.Bottom;
+        _log.Height = 84;
+        _log.BackColor = Color.FromArgb(10, 12, 16);
+        _log.ForeColor = Color.FromArgb(130, 210, 170);
+        _log.Font = new Font("Consolas", 8.5f);
+        Controls.Add(_log);
+
+        _playerLink.AutoSize = false;
+        _playerLink.Height = 28;
+        _playerLink.Dock = DockStyle.Bottom;
+        _playerLink.LinkColor = AccentColor2;
+        _playerLink.ActiveLinkColor = AccentColor;
+        _playerLink.VisitedLinkColor = AccentColor2;
+        _playerLink.LinkBehavior = LinkBehavior.HoverUnderline;
+        _playerLink.Font = new Font("Segoe UI", 8.75f);
+        _playerLink.Padding = new Padding(24, 6, 4, 0);
+        _playerLink.BackColor = BackColorDark;
+        _playerLink.LinkClicked += OnPlayerLinkClick;
+        Controls.Add(_playerLink);
+        _playerLink.BringToFront();
+
+        _rowMenu.MenuItems.Add("Close this client", OnCloseRow);
+        _rowMenu.MenuItems.Add("Join private server…", OnJoinPrivateRow);
+        _rowMenu.MenuItems.Add("-");
+        _rowMenu.MenuItems.Add("Copy nickname", OnCopyRowNick);
+        _clientList.ContextMenu = _rowMenu;
+
+        _timer.Interval = 1000;
+        _timer.Tick += OnTimerTick;
+        _timer.Start();
+
+        Load += OnLoad;
+        FormClosing += OnClosing;
+    }
+
+    // ----- Top bar (title + launch controls) ---------------------------
+
+    private void BuildTopBar()
+    {
+        _topBar.Dock = DockStyle.Top;
+        _topBar.Height = 132;
+        _topBar.BackColor = Color.FromArgb(18, 22, 32);
+        _topBar.Paint += OnTopBarPaint;
+        Controls.Add(_topBar);
+        _topBar.BringToFront();
 
         Label title = new Label();
         title.Text = "MultiRoblox";
-        title.Font = new Font("Segoe UI", 26f, FontStyle.Bold);
+        title.Font = new Font("Segoe UI", 17f, FontStyle.Bold);
         title.ForeColor = TextColor;
         title.AutoSize = true;
-        title.Location = new Point(28, 22);
+        title.Location = new Point(24, 14);
         title.BackColor = Color.Transparent;
-        _header.Controls.Add(title);
-
-        Label subtitle = new Label();
-        subtitle.Text = "Unlimited Roblox windows · one click each";
-        subtitle.AutoSize = true;
-        subtitle.ForeColor = MutedColor;
-        subtitle.Font = new Font("Segoe UI", 10f);
-        subtitle.Location = new Point(30, 64);
-        subtitle.BackColor = Color.Transparent;
-        _header.Controls.Add(subtitle);
+        _topBar.Controls.Add(title);
 
         _versionLabel.Text = VersionText();
         _versionLabel.AutoSize = true;
         _versionLabel.ForeColor = AccentColor2;
-        _versionLabel.Font = new Font("Segoe UI Semibold", 9f);
+        _versionLabel.Font = new Font("Segoe UI Semibold", 8.5f);
         _versionLabel.BackColor = Color.FromArgb(32, 56, 152, 255);
-        _versionLabel.Padding = new Padding(10, 4, 10, 4);
-        _versionLabel.Location = new Point(ClientSize.Width - 92, 28);
-        _versionLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _header.Controls.Add(_versionLabel);
+        _versionLabel.Padding = new Padding(8, 3, 8, 3);
+        _topBar.Controls.Add(_versionLabel);
 
-        _launchButton.Text = "Launch Instance";
-        _launchButton.Size = new Size(504, 64);
-        _launchButton.Location = new Point(28, 128);
-        _launchButton.Anchor = AnchorStyles.Top | AnchorStyles.Left
-            | AnchorStyles.Right;
+        _countLabel.Text = "0 clients";
+        _countLabel.AutoSize = true;
+        _countLabel.Font = new Font("Segoe UI Semibold", 9f);
+        _countLabel.ForeColor = MutedColor;
+        _countLabel.BackColor = PanelColor;
+        _countLabel.Padding = new Padding(10, 6, 10, 6);
+        _topBar.Controls.Add(_countLabel);
+
+        _guardLabel.Text = "Lock: …";
+        _guardLabel.AutoSize = true;
+        _guardLabel.Font = new Font("Segoe UI Semibold", 9f);
+        _guardLabel.ForeColor = MutedColor;
+        _guardLabel.BackColor = PanelColor;
+        _guardLabel.Padding = new Padding(10, 6, 10, 6);
+        _topBar.Controls.Add(_guardLabel);
+
+        _accountsButton.Text = "Accounts";
+        _accountsButton.Size = new Size(88, 30);
+        _accountsButton.FlatStyle = FlatStyle.Flat;
+        _accountsButton.FlatAppearance.BorderSize = 1;
+        _accountsButton.FlatAppearance.BorderColor = BorderColor;
+        _accountsButton.FlatAppearance.MouseOverBackColor = PanelElevated;
+        _accountsButton.BackColor = PanelColor;
+        _accountsButton.ForeColor = TextColor;
+        _accountsButton.Font = new Font("Segoe UI Semibold", 9f);
+        _accountsButton.Cursor = Cursors.Hand;
+        _accountsButton.Click += OnAccountsClick;
+        _topBar.Controls.Add(_accountsButton);
+
+        _settingsButton.Text = "Settings";
+        _settingsButton.Size = new Size(88, 30);
+        _settingsButton.FlatStyle = FlatStyle.Flat;
+        _settingsButton.FlatAppearance.BorderSize = 1;
+        _settingsButton.FlatAppearance.BorderColor = BorderColor;
+        _settingsButton.FlatAppearance.MouseOverBackColor = PanelElevated;
+        _settingsButton.BackColor = PanelColor;
+        _settingsButton.ForeColor = TextColor;
+        _settingsButton.Font = new Font("Segoe UI Semibold", 9f);
+        _settingsButton.Cursor = Cursors.Hand;
+        _settingsButton.Click += OnSettingsClick;
+        _topBar.Controls.Add(_settingsButton);
+
+        _accountPicker.DropDownStyle = ComboBoxStyle.DropDownList;
+        _accountPicker.Font = new Font("Segoe UI", 9.5f);
+        _accountPicker.BackColor = PanelColor;
+        _accountPicker.ForeColor = TextColor;
+        _accountPicker.FlatStyle = FlatStyle.Flat;
+        _topBar.Controls.Add(_accountPicker);
+
+        _launchButton.Text = "Launch";
+        _launchButton.Size = new Size(110, 34);
         _launchButton.FlatStyle = FlatStyle.Flat;
         _launchButton.FlatAppearance.BorderSize = 0;
         _launchButton.FlatAppearance.MouseOverBackColor = AccentColor2;
@@ -120,165 +236,99 @@ internal sealed class ControllerForm : Form
             Color.FromArgb(40, 130, 230);
         _launchButton.BackColor = AccentColor;
         _launchButton.ForeColor = Color.White;
-        _launchButton.Font = new Font("Segoe UI Semibold", 15f);
+        _launchButton.Font = new Font("Segoe UI Semibold", 10.5f);
         _launchButton.Cursor = Cursors.Hand;
-        _launchButton.Click += new EventHandler(OnLaunchClick);
-        Controls.Add(_launchButton);
+        _launchButton.Click += OnLaunchClick;
+        _topBar.Controls.Add(_launchButton);
 
-        // Status pills row
-        _statusBar.Location = new Point(28, 208);
-        _statusBar.Size = new Size(504, 44);
-        _statusBar.Anchor = AnchorStyles.Top | AnchorStyles.Left
-            | AnchorStyles.Right;
-        _statusBar.BackColor = BackColorDark;
-        Controls.Add(_statusBar);
-
-        StylePill(_countLabel, "0 instances");
-        _countLabel.Location = new Point(0, 6);
-        _statusBar.Controls.Add(_countLabel);
-
-        StylePill(_guardLabel, "Lock: …");
-        _guardLabel.Location = new Point(148, 6);
-        _statusBar.Controls.Add(_guardLabel);
+        _launchAllButton.Text = "Launch All";
+        _launchAllButton.Size = new Size(96, 34);
+        _launchAllButton.FlatStyle = FlatStyle.Flat;
+        _launchAllButton.FlatAppearance.BorderSize = 1;
+        _launchAllButton.FlatAppearance.BorderColor = BorderColor;
+        _launchAllButton.FlatAppearance.MouseOverBackColor = PanelElevated;
+        _launchAllButton.BackColor = PanelColor;
+        _launchAllButton.ForeColor = TextColor;
+        _launchAllButton.Font = new Font("Segoe UI Semibold", 9.5f);
+        _launchAllButton.Cursor = Cursors.Hand;
+        _launchAllButton.Click += OnLaunchAllClick;
+        _topBar.Controls.Add(_launchAllButton);
 
         _stopButton.Text = "Stop All";
-        _stopButton.Size = new Size(110, 36);
-        _stopButton.Location = new Point(394, 4);
-        _stopButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _stopButton.Size = new Size(96, 34);
         _stopButton.FlatStyle = FlatStyle.Flat;
         _stopButton.FlatAppearance.BorderSize = 1;
-        _stopButton.FlatAppearance.BorderColor = BorderColor;
-        _stopButton.FlatAppearance.MouseOverBackColor = PanelElevated;
-        _stopButton.BackColor = PanelColor;
-        _stopButton.ForeColor = TextColor;
+        _stopButton.FlatAppearance.BorderColor = Color.FromArgb(90, 240, 110, 120);
+        _stopButton.FlatAppearance.MouseOverBackColor =
+            Color.FromArgb(36, 240, 110, 120);
+        _stopButton.BackColor = Color.FromArgb(30, 22, 26);
+        _stopButton.ForeColor = Color.FromArgb(250, 150, 160);
         _stopButton.Font = new Font("Segoe UI Semibold", 9.5f);
         _stopButton.Cursor = Cursors.Hand;
-        _stopButton.Click += new EventHandler(OnStopClick);
-        _statusBar.Controls.Add(_stopButton);
+        _stopButton.Click += OnStopClick;
+        _topBar.Controls.Add(_stopButton);
 
         _topMost.Text = "  Keep on top";
         _topMost.AutoSize = true;
         _topMost.ForeColor = MutedColor;
-        _topMost.Font = new Font("Segoe UI", 9.5f);
-        _topMost.Location = new Point(28, 262);
-        _topMost.CheckedChanged += new EventHandler(OnTopMostChanged);
-        Controls.Add(_topMost);
+        _topMost.Font = new Font("Segoe UI", 9f);
+        _topMost.CheckedChanged += OnTopMostChanged;
+        _topBar.Controls.Add(_topMost);
 
-        _playerLink.AutoSize = false;
-        _playerLink.Size = new Size(504, 36);
-        _playerLink.Location = new Point(28, 286);
-        _playerLink.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        _playerLink.LinkColor = AccentColor2;
-        _playerLink.ActiveLinkColor = AccentColor;
-        _playerLink.VisitedLinkColor = AccentColor2;
-        _playerLink.LinkBehavior = LinkBehavior.HoverUnderline;
-        _playerLink.Font = new Font("Segoe UI", 8.75f);
-        _playerLink.BackColor = BackColorDark;
-        _playerLink.LinkClicked += new LinkLabelLinkClickedEventHandler(OnPlayerLinkClick);
-        Controls.Add(_playerLink);
-
-        _instancesHeading.Text = "RUNNING INSTANCES";
-        _instancesHeading.AutoSize = true;
-        _instancesHeading.ForeColor = MutedColor;
-        _instancesHeading.Font = new Font("Segoe UI Semibold", 8f);
-        _instancesHeading.Location = new Point(30, 328);
-        Controls.Add(_instancesHeading);
-
-        _clientList.View = View.Details;
-        _clientList.FullRowSelect = true;
-        _clientList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _clientList.Location = new Point(28, 350);
-        _clientList.Size = new Size(504, 120);
-        _clientList.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
-            | AnchorStyles.Left | AnchorStyles.Right;
-        _clientList.BackColor = PanelColor;
-        _clientList.ForeColor = TextColor;
-        _clientList.BorderStyle = BorderStyle.None;
-        _clientList.Font = new Font("Segoe UI", 9.5f);
-        _clientList.OwnerDraw = true;
-        _clientList.DrawColumnHeader += new DrawListViewColumnHeaderEventHandler(OnDrawColumnHeader);
-        _clientList.DrawItem += new DrawListViewItemEventHandler(OnDrawItem);
-        _clientList.DrawSubItem += new DrawListViewSubItemEventHandler(OnDrawSubItem);
-        _clientList.Columns.Add("#", 44);
-        _clientList.Columns.Add("PID", 90);
-        _clientList.Columns.Add("Type", 120);
-        _clientList.Columns.Add("Uptime", 230);
-        Controls.Add(_clientList);
-
-        _activityHeading.Text = "ACTIVITY";
-        _activityHeading.AutoSize = true;
-        _activityHeading.ForeColor = MutedColor;
-        _activityHeading.Font = new Font("Segoe UI Semibold", 8f);
-        _activityHeading.Location = new Point(30, 484);
-        _activityHeading.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-        Controls.Add(_activityHeading);
-
-        _log.Multiline = true;
-        _log.ReadOnly = true;
-        _log.ScrollBars = ScrollBars.Vertical;
-        _log.BorderStyle = BorderStyle.None;
-        _log.Location = new Point(28, 506);
-        _log.Size = new Size(504, 90);
-        _log.Anchor = AnchorStyles.Bottom | AnchorStyles.Left
-            | AnchorStyles.Right;
-        _log.BackColor = Color.FromArgb(10, 12, 16);
-        _log.ForeColor = Color.FromArgb(130, 210, 170);
-        _log.Font = new Font("Consolas", 8.5f);
-        Controls.Add(_log);
-
-        _timer.Interval = 1500;
-        _timer.Tick += new EventHandler(OnTimerTick);
-        _timer.Start();
-
-        Load += new EventHandler(OnLoad);
-        FormClosing += new FormClosingEventHandler(OnClosing);
-        Resize += new EventHandler(OnFormResize);
+        _topBar.Resize += OnTopBarResize;
+        OnTopBarResize(null, EventArgs.Empty);
     }
 
-    private static void StylePill(Label pill, string text)
+    private void OnTopBarResize(object sender, EventArgs e)
     {
-        pill.Text = text;
-        pill.AutoSize = true;
-        pill.Font = new Font("Segoe UI Semibold", 9f);
-        pill.ForeColor = TextColor;
-        pill.BackColor = PanelColor;
-        pill.Padding = new Padding(12, 8, 12, 8);
+        int right = _topBar.Width - 24;
+        int row2y = 60, row3y = 98;
+
+        _versionLabel.Left = right - _versionLabel.Width;
+        _versionLabel.Top = 18;
+
+        _settingsButton.Location = new Point(right - _settingsButton.Width, 16);
+        _accountsButton.Location = new Point(
+            _settingsButton.Left - _accountsButton.Width - 8, 16);
+
+        int x = right;
+        x -= _stopButton.Width; _stopButton.Location = new Point(x, row3y); x -= 8;
+        x -= _launchAllButton.Width; _launchAllButton.Location = new Point(x, row3y); x -= 8;
+        x -= _launchButton.Width; _launchButton.Location = new Point(x, row3y - 2);
+        _accountPicker.SetBounds(24, row3y + 2, Math.Max(160, x - 32), 30);
+
+        _countLabel.Location = new Point(24, row2y);
+        _guardLabel.Location = new Point(_countLabel.Right + 8, row2y);
+        _topMost.Location = new Point(_guardLabel.Right + 16, row2y + 5);
     }
 
-    private void OnHeaderPaint(object sender, PaintEventArgs e)
+    private void OnTopBarPaint(object sender, PaintEventArgs e)
     {
-        Rectangle r = _header.ClientRectangle;
+        Rectangle r = _topBar.ClientRectangle;
         using (LinearGradientBrush brush = new LinearGradientBrush(
             r,
-            Color.FromArgb(22, 28, 42),
+            Color.FromArgb(20, 25, 38),
             Color.FromArgb(14, 16, 22),
             LinearGradientMode.Vertical))
         {
             e.Graphics.FillRectangle(brush, r);
         }
-        using (Pen pen = new Pen(Color.FromArgb(40, 56, 152, 255), 2f))
+        using (Pen pen = new Pen(Color.FromArgb(36, 56, 152, 255), 2f))
         {
             e.Graphics.DrawLine(pen, 0, r.Bottom - 1, r.Right, r.Bottom - 1);
         }
     }
 
-    private void OnFormResize(object sender, EventArgs e)
-    {
-        // Keep version chip tucked into the header's right edge.
-        _versionLabel.Left = Math.Max(200, _header.Width - _versionLabel.Width - 28);
-        _stopButton.Left = Math.Max(280, _statusBar.Width - _stopButton.Width);
-    }
+    // ----- List drawing --------------------------------------------------
 
     private void OnDrawColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
     {
-        using (SolidBrush bg = new SolidBrush(PanelElevated))
+        using (SolidBrush bg = new SolidBrush(BackColorDark))
             e.Graphics.FillRectangle(bg, e.Bounds);
         TextRenderer.DrawText(
-            e.Graphics,
-            e.Header.Text,
-            new Font("Segoe UI Semibold", 8.25f),
-            e.Bounds,
-            MutedColor,
+            e.Graphics, e.Header.Text,
+            new Font("Segoe UI Semibold", 8f),
+            e.Bounds, MutedColor,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter
                 | TextFormatFlags.LeftAndRightPadding);
     }
@@ -290,26 +340,237 @@ internal sealed class ControllerForm : Form
 
     private void OnDrawSubItem(object sender, DrawListViewSubItemEventArgs e)
     {
-        Color row = (e.ItemIndex % 2 == 0) ? PanelColor : PanelElevated;
+        ListViewItem item = e.Item;
+        bool detail = item.SubItems[0].Text.StartsWith("└");
+        Color row = detail ? Color.FromArgb(20, 24, 32)
+            : (e.ItemIndex % 2 == 0 ? PanelColor : PanelElevated);
         using (SolidBrush bg = new SolidBrush(row))
             e.Graphics.FillRectangle(bg, e.Bounds);
-        Color ink = e.ColumnIndex == 0 ? AccentColor2 : TextColor;
+
+        Color ink = TextColor;
+        if (e.ColumnIndex == 0 && !detail)
+            ink = AccentColor2;
+        else if (detail || e.ColumnIndex == 2)
+            ink = MutedColor;
+        if (detail && e.ColumnIndex == 0)
+            ink = MutedColor;
+
+        Font f = detail ? new Font("Consolas", 8.25f) : _clientList.Font;
         TextRenderer.DrawText(
-            e.Graphics,
-            e.SubItem.Text,
-            _clientList.Font,
-            e.Bounds,
-            ink,
+            e.Graphics, e.SubItem.Text, f, e.Bounds, ink,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter
                 | TextFormatFlags.LeftAndRightPadding
                 | TextFormatFlags.EndEllipsis);
+        if (detail) f.Dispose();
     }
+
+    private void OnListMouseDown(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Right)
+            return;
+        ListViewHitTestInfo hit = _clientList.HitTest(e.Location);
+        if (hit.Item == null)
+        {
+            _rowMenu.MenuItems[0].Enabled = false;
+            _rowMenu.MenuItems[2].Enabled = false;
+        }
+        else
+        {
+            hit.Item.Selected = true;
+            bool detail = hit.Item.SubItems[0].Text.StartsWith("└");
+            _rowMenu.MenuItems[0].Enabled = !detail;
+            _rowMenu.MenuItems[1].Enabled = !detail;
+            _rowMenu.MenuItems[3].Enabled = !detail;
+        }
+    }
+
+    private void OnListDoubleClick(object sender, MouseEventArgs e)
+    {
+        ListViewHitTestInfo hit = _clientList.HitTest(e.Location);
+        if (hit.Item == null)
+            return;
+        string tag = hit.Item.SubItems[0].Text;
+        if (tag.StartsWith("└"))
+            return;
+        int pid;
+        if (!int.TryParse(hit.Item.SubItems[2].Text, out pid))
+            return;
+        if (_expandedPids.Contains(pid))
+            _expandedPids.Remove(pid);
+        else
+            _expandedPids.Add(pid);
+        RefreshStatus();
+    }
+
+    private void OnCloseRow(object sender, EventArgs e)
+    {
+        if (_clientList.SelectedItems.Count == 0)
+            return;
+        int pid;
+        if (!int.TryParse(_clientList.SelectedItems[0].SubItems[2].Text, out pid))
+            return;
+        CloseClient(pid);
+    }
+
+    private void OnCopyRowNick(object sender, EventArgs e)
+    {
+        if (_clientList.SelectedItems.Count == 0)
+            return;
+        string nick = _clientList.SelectedItems[0].SubItems[1].Text;
+        if (!string.IsNullOrEmpty(nick))
+            Clipboard.SetText(nick);
+    }
+
+    private void OnJoinPrivateRow(object sender, EventArgs e)
+    {
+        if (_clientList.SelectedItems.Count == 0)
+            return;
+        int pid;
+        if (!int.TryParse(_clientList.SelectedItems[0].SubItems[2].Text, out pid))
+            return;
+
+        // Default suggestion: the private link stored on the account that
+        // owns this client, if we know it.
+        string nick = _clientList.SelectedItems[0].SubItems[1].Text;
+        string clientNick;
+        _nickByPid.TryGetValue(pid, out clientNick);
+        string suggest = "";
+        foreach (Account a in Store.LoadAccounts())
+        {
+            if (!string.IsNullOrEmpty(a.PrivateLink)
+                && (a.DisplayName() == nick || a.DisplayName() == clientNick))
+            {
+                suggest = a.PrivateLink;
+                break;
+            }
+        }
+
+        string link = InputBox.Show(this, "Join private server",
+            "Private server link (roblox.com/share?code=…):", suggest);
+        if (string.IsNullOrWhiteSpace(link))
+            return;
+        JoinPrivateServer(pid, link.Trim());
+    }
+
+    // Tell one running client (by pid) to join a private server. Handles
+    // both share links (?code=…) and plain placeIds — a share code needs a
+    // short API call to resolve to a place id first.
+    private void JoinPrivateServer(int pid, string link)
+    {
+        try
+        {
+            Process p = Process.GetProcessById(pid);
+            if (p == null || p.HasExited)
+            {
+                AppendLog("Client " + pid + " is no longer running.");
+                return;
+            }
+        }
+        catch
+        {
+            AppendLog("Client " + pid + " is no longer running.");
+            return;
+        }
+
+        string code = null;
+        string placeId = null;
+
+        Match codeMatch = Regex.Match(link,
+            @"[?&]code=([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
+        if (codeMatch.Success)
+            code = codeMatch.Groups[1].Value;
+
+        Match placeMatch = Regex.Match(link, @"[?&]placeId=(\d+)",
+            RegexOptions.IgnoreCase);
+        if (placeMatch.Success)
+            placeId = placeMatch.Groups[1].Value;
+        else if (code == null)
+        {
+            Match idMatch = Regex.Match(link, @"games/(\d+)", RegexOptions.IgnoreCase);
+            if (idMatch.Success)
+                placeId = idMatch.Groups[1].Value;
+        }
+
+        if (code == null && placeId == null)
+        {
+            AppendLog("That link has no code= or placeId= — can't join it.");
+            return;
+        }
+
+        Thread worker = new Thread(delegate ()
+        {
+            try
+            {
+                if (placeId == null)
+                {
+                    AppendLog("Resolving private server code…");
+                    placeId = ResolvePrivateCode(code);
+                    if (placeId == null)
+                    {
+                        AppendLog("Could not resolve the share code (link expired "
+                            + "or not a private-server link).");
+                        return;
+                    }
+                }
+                // Re-launching the same exe routes the join into the existing
+                // client through Roblox's own protocol handling.
+                string player = ResolvePlayerPath();
+                if (player == null)
+                {
+                    AppendLog("Cannot join: Roblox player not found.");
+                    return;
+                }
+                ProcessStartInfo info = new ProcessStartInfo();
+                info.FileName = player;
+                info.Arguments = string.Format(
+                    "roblox://experiences/start?placeId={0}&launchData=", placeId);
+                info.UseShellExecute = false;
+                Process.Start(info);
+                AppendLog("Sent private server join to client " + pid + ".");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Join failed: " + ex.Message);
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
+    // share?code=… -> placeId via the public API.
+    private static string ResolvePrivateCode(string code)
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (WebClient web = new WebClient())
+            {
+                web.Headers.Add("User-Agent", "MultiRoblox");
+                string json = web.DownloadString(
+                    "https://apis.roblox.com/share/v1/links/" + code);
+                Match m = Regex.Match(json, "\"placeId\"\\s*:\\s*(\\d+)");
+                if (m.Success)
+                    return m.Groups[1].Value;
+                m = Regex.Match(json, "\"targetId\"\\s*:\\s*(\\d+)");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ----- Lifecycle ------------------------------------------------------
 
     private void OnLoad(object sender, EventArgs e)
     {
-        // Roblox must not already own the singleton Event, otherwise the next
-        // launch will take over and close the first client. Only when Roblox
-        // holds that lock do we close the open clients to free it.
+        var settings = Store.LoadSettings();
+        TopMost = Store.GetBool(settings, "topMost", false);
+        _topMost.Checked = TopMost;
+        if (Store.GetBool(settings, "hideLog", false))
+            _log.Visible = false;
+
         if (EventNameHeldByRoblox())
         {
             int closed = StopAllPlayers();
@@ -319,6 +580,7 @@ internal sealed class ControllerForm : Form
         }
 
         EnsureGuard(true);
+        RefreshAccountPicker();
         RefreshStatus();
         RefreshPlayerLink();
         string player = ResolvePlayerPath();
@@ -330,8 +592,7 @@ internal sealed class ControllerForm : Form
                 + "RobloxPlayerBeta.exe.");
             PromptForPlayerPath(false);
         }
-        AppendLog("Ready. Your first window uses your saved account.");
-        AppendLog("Every extra window opens at the login screen for another account.");
+        AppendLog("Ready. Pick an account (or Saved login) and press Launch.");
 
         StartUpdateCheck();
     }
@@ -392,8 +653,8 @@ internal sealed class ControllerForm : Form
             string rejectReason;
             if (!ValidatePlayerExe(dlg.FileName, out rejectReason))
             {
-                MessageBox.Show(this, rejectReason, "MultiRoblox", MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                MessageBox.Show(this, rejectReason, "MultiRoblox",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -406,6 +667,38 @@ internal sealed class ControllerForm : Form
     private void OnTopMostChanged(object sender, EventArgs e)
     {
         TopMost = _topMost.Checked;
+        var settings = Store.LoadSettings();
+        settings["topMost"] = _topMost.Checked ? "1" : "0";
+        Store.SaveSettings(settings);
+    }
+
+    private void OnSettingsClick(object sender, EventArgs e)
+    {
+        using (SettingsForm dlg = new SettingsForm())
+        {
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+                AppendLog("Settings saved.");
+        }
+    }
+
+    private void OnAccountsClick(object sender, EventArgs e)
+    {
+        using (AccountsForm dlg = new AccountsForm())
+        {
+            dlg.ShowDialog(this);
+        }
+        RefreshAccountPicker();
+    }
+
+    private void RefreshAccountPicker()
+    {
+        _accountPicker.Items.Clear();
+        _accountPicker.Items.Add("Saved login (default)");
+        foreach (Account a in Store.LoadAccounts())
+            _accountPicker.Items.Add(a);
+        _accountPicker.Items.Add("Blank login screen");
+        if (_accountPicker.SelectedIndex < 0)
+            _accountPicker.SelectedIndex = 0;
     }
 
     // ----- Version & auto-update ---------------------------------------
@@ -425,12 +718,8 @@ internal sealed class ControllerForm : Form
         return "v" + v.Major + "." + v.Minor + "." + v.Build;
     }
 
-    // Once at startup: ask GitHub for the newest release. If it is newer than
-    // this build, download it and swap it in. A running exe can be renamed on
-    // Windows, so the update takes effect the next time the app starts.
     private void StartUpdateCheck()
     {
-        // Remove leftovers from a previous update.
         try
         {
             string old = Application.ExecutablePath + ".old";
@@ -479,7 +768,6 @@ internal sealed class ControllerForm : Form
             int.Parse(tagMatch.Groups[3].Value));
         Version current = CurrentVersion();
 
-        // Dev builds (0.0.*) never self-update; release builds only move forward.
         if (current.Major == 0 || latest <= current)
             return;
 
@@ -496,17 +784,16 @@ internal sealed class ControllerForm : Form
             web.DownloadFile(url, fresh);
         }
 
-        FileInfo info = new FileInfo(fresh);
         if (!LooksLikeWindowsExe(fresh))
         {
-            long bytes = info.Exists ? info.Length : 0;
+            long bytes = File.Exists(fresh)
+                ? new FileInfo(fresh).Length : 0;
             try { File.Delete(fresh); } catch { }
             AppendLog("Update download looked wrong (" + bytes
                 + " bytes); keeping current version.");
             return;
         }
 
-        // Swap: running exe is renamed aside, new one takes its place.
         string old = exe + ".old";
         try { if (File.Exists(old)) File.Delete(old); } catch { }
         File.Move(exe, old);
@@ -516,23 +803,14 @@ internal sealed class ControllerForm : Form
         }
         catch
         {
-            // Roll back so the app still exists on disk.
             File.Move(old, exe);
             throw;
         }
 
         AppendLog("Updated to v" + latest.Major + "." + latest.Minor + "."
             + latest.Build + ". It will run the next time you open MultiRoblox.");
-        BeginInvoke((MethodInvoker)delegate
-        {
-            _versionLabel.Text = VersionText() + "  (v" + latest.Major + "."
-                + latest.Minor + "." + latest.Build + " on next start)";
-        });
     }
 
-    // True when the file looks like a Windows PE executable (not an HTML error
-    // page or truncated download). Release builds are ~45–160 KB depending on
-    // features — a fixed 50 KB cutoff was rejecting valid updates.
     private static bool LooksLikeWindowsExe(string path)
     {
         try
@@ -546,7 +824,6 @@ internal sealed class ControllerForm : Form
                     return false;
                 int b0 = fs.ReadByte();
                 int b1 = fs.ReadByte();
-                // "MZ" — DOS/PE header
                 return b0 == 0x4D && b1 == 0x5A;
             }
         }
@@ -556,11 +833,8 @@ internal sealed class ControllerForm : Form
         }
     }
 
-    // Roblox refuses to open another client while these two named objects
-    // already exist. By owning them ourselves for the app's lifetime, every
-    // extra client is allowed to start. The second name is intentionally a
-    // Mutex so Roblox's attempt to make an Event of the same name collides
-    // and fails, which is what keeps additional instances alive.
+    // ----- Singleton guard ----------------------------------------------
+
     private void EnsureGuard(bool allowStopRoblox)
     {
         if (_guardActive && GuardStillOurs())
@@ -568,8 +842,6 @@ internal sealed class ControllerForm : Form
 
         ReleaseGuardHandles();
 
-        // If Roblox already created ROBLOX_singletonEvent as an Event, we
-        // cannot claim that name as a Mutex. Closing Roblox frees it.
         if (allowStopRoblox && EventNameHeldByRoblox())
         {
             int closed = StopAllPlayers();
@@ -586,7 +858,6 @@ internal sealed class ControllerForm : Form
             _singletonEventBlocker =
                 CreateSharedMutex("ROBLOX_singletonEvent", out b);
 
-            // Confirm the Event name is ours (a Mutex), not Roblox's Event.
             if (EventNameHeldByRoblox())
             {
                 ReleaseGuardHandles();
@@ -619,9 +890,6 @@ internal sealed class ControllerForm : Form
         _guardActive = false;
     }
 
-    // True when something (almost always Roblox) already created
-    // ROBLOX_singletonEvent as an EventWaitHandle. In that state a second
-    // client will tell the first one to quit.
     private static bool EventNameHeldByRoblox()
     {
         try
@@ -635,7 +903,6 @@ internal sealed class ControllerForm : Form
         }
         catch
         {
-            // Wrong type (our Mutex) or access denied — treat as not Roblox's Event.
             return false;
         }
     }
@@ -657,10 +924,23 @@ internal sealed class ControllerForm : Form
         return new Mutex(true, name, out created, security);
     }
 
+    // ----- Launching ------------------------------------------------------
+
+    private Account SelectedAccount()
+    {
+        if (_accountPicker.SelectedIndex <= 0
+            || _accountPicker.SelectedIndex == _accountPicker.Items.Count - 1)
+            return null;
+        return _accountPicker.SelectedItem as Account;
+    }
+
     private void OnLaunchClick(object sender, EventArgs e)
     {
-        // Never launch while Roblox still owns the singleton Event — that is
-        // exactly the "first window quits" failure mode.
+        LaunchSelected();
+    }
+
+    private void LaunchSelected()
+    {
         EnsureGuard(CountPlayers() == 0);
         if (!_guardActive)
         {
@@ -668,29 +948,32 @@ internal sealed class ControllerForm : Form
             return;
         }
 
-        // The very first window keeps your saved login. Every window after
-        // that opens at the Roblox login screen so you can sign into a
-        // different account, without disturbing the accounts already open.
-        bool freshLogin = _launchCount >= 1 || CountPlayers() >= 1;
+        Account account = SelectedAccount();
+        // blank login screen choice = last item and no account
+        bool blank = _accountPicker.SelectedIndex == _accountPicker.Items.Count - 1;
+        bool freshLogin = !blank && account == null
+            && (_launchCount >= 1 || CountPlayers() >= 1);
+
         _launchCount++;
+        SetLaunchUi(true);
+        int wantedIndex = _accountPicker.SelectedIndex;
 
-        _launchButton.Enabled = false;
-        _launchButton.Text = "Launching...";
-
-        // Run on a worker thread: the logged-out launch briefly waits while
-        // the new client reads its files, and we don't want to freeze the UI.
         Thread worker = new Thread(delegate ()
         {
             try
             {
-                LaunchOneInstance(freshLogin);
+                if (account != null)
+                    LaunchWithAccount(account);
+                else
+                    LaunchOneInstance(freshLogin);
             }
             finally
             {
                 BeginInvoke((MethodInvoker)delegate
                 {
-                    _launchButton.Enabled = true;
-                    _launchButton.Text = "Launch Instance";
+                    SetLaunchUi(false);
+                    if (wantedIndex >= 0 && wantedIndex < _accountPicker.Items.Count)
+                        _accountPicker.SelectedIndex = wantedIndex;
                     RefreshStatus();
                 });
             }
@@ -700,9 +983,189 @@ internal sealed class ControllerForm : Form
         worker.Start();
     }
 
-    // Each press starts one more Roblox player. Prefer the classic desktop
-    // player; fall back to the Microsoft Store client if that's all that's
-    // installed. When freshLogin is true the new window starts logged out.
+    private void OnLaunchAllClick(object sender, EventArgs e)
+    {
+        if (_batchRunning)
+            return;
+        List<Account> accounts = Store.LoadAccounts();
+        if (accounts.Count == 0)
+        {
+            AppendLog("Launch All: no accounts. Open Accounts and add some.");
+            return;
+        }
+        EnsureGuard(CountPlayers() == 0);
+        if (!_guardActive)
+        {
+            AppendLog("Launch blocked: multi-instance lock is not held.");
+            return;
+        }
+        _batchRunning = true;
+        SetLaunchUi(true);
+        int delay = Store.GetInt(Store.LoadSettings(), "launchDelay", 4);
+
+        Thread worker = new Thread(delegate ()
+        {
+            try
+            {
+                foreach (Account a in accounts)
+                {
+                    LaunchWithAccount(a);
+                    Thread.Sleep(Math.Max(1, delay) * 1000);
+                }
+            }
+            finally
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    _batchRunning = false;
+                    SetLaunchUi(false);
+                    RefreshStatus();
+                });
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
+    private void SetLaunchUi(bool busy)
+    {
+        _launchButton.Enabled = !busy;
+        _launchAllButton.Enabled = !busy;
+        _accountPicker.Enabled = !busy;
+        _launchButton.Text = busy ? "Launching..." : "Launch";
+    }
+
+    private static string CookiePath()
+    {
+        return Path.Combine(
+            Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData),
+            "Roblox\\LocalStorage\\RobloxCookies.dat");
+    }
+
+    // Launch one client for a stored account. If the account has a captured
+    // RobloxCookies.dat snapshot, swap it in so the client signs in by itself.
+    // Otherwise open a blank login window and (optionally) auto-type the
+    // saved login and password.
+    private void LaunchWithAccount(Account account)
+    {
+        string player = ResolvePlayerPath();
+        if (player == null)
+        {
+            BeginInvoke((MethodInvoker)delegate
+            {
+                AppendLog("Cannot launch: Roblox player not found.");
+                PromptForPlayerPath(true);
+            });
+            return;
+        }
+
+        var existing = new HashSet<int>();
+        foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
+            existing.Add(p.Id);
+
+        string cookie = CookiePath();
+        string held = cookie + ".mrhold";
+        string snapshot = account.DatFile;
+        bool usedSnapshot = !string.IsNullOrEmpty(snapshot) && File.Exists(snapshot);
+        bool heldOriginal = false;
+        bool reported = false;
+
+        try
+        {
+            if (usedSnapshot)
+            {
+                // Hide the real cookies, put this account's snapshot in place.
+                try
+                {
+                    if (File.Exists(held)) File.Delete(held);
+                    if (File.Exists(cookie)) { File.Move(cookie, held); heldOriginal = true; }
+                    File.Copy(snapshot, cookie, true);
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("Cookie swap failed (" + ex.Message
+                        + "); opening a blank login window instead.");
+                    usedSnapshot = false;
+                }
+            }
+
+            StartPlayer(player, Path.GetDirectoryName(player));
+
+            if (usedSnapshot)
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    AppendLog("Opening a window for " + account.DisplayName() + "...");
+                });
+            }
+            else
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    AppendLog("Opening a blank login window for "
+                        + account.DisplayName() + "...");
+                });
+            }
+
+            int newPid;
+            if (WaitForNewWindow(existing, 60, out newPid))
+            {
+                _nickByPid[newPid] = account.DisplayName();
+                reported = true;
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    RefreshStatus();
+                });
+
+                if (!usedSnapshot
+                    && Store.GetBool(Store.LoadSettings(), "autoType", true)
+                    && !string.IsNullOrEmpty(account.Password))
+                {
+                    Thread.Sleep(2000);
+                    AutoTypeLogin(account.Login, account.Password);
+                }
+            }
+            else
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    AppendLog("New window is taking a while; sign in when it appears.");
+                });
+            }
+
+            if (usedSnapshot)
+            {
+                // Margin past the auth read, then restore the default cookie.
+                Thread.Sleep(3000);
+            }
+        }
+        finally
+        {
+            if (usedSnapshot)
+            {
+                try
+                {
+                    if (File.Exists(cookie)) File.Delete(cookie);
+                    if (heldOriginal && File.Exists(held))
+                        File.Move(held, cookie);
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("Warning: could not restore your saved login file ("
+                        + ex.Message + "). It is safe at " + held);
+                }
+            }
+            if (!reported)
+            {
+                // Window never showed; nothing to name.
+            }
+        }
+    }
+
+    // Launch with whatever login is currently saved in RobloxCookies.dat
+    // (picker = "Saved login") or with the cookies hidden (picker =
+    // "Blank login screen").
     private void LaunchOneInstance(bool freshLogin)
     {
         string player = ResolvePlayerPath();
@@ -716,22 +1179,13 @@ internal sealed class ControllerForm : Form
             return;
         }
 
-        string playerDir = Path.GetDirectoryName(player);
-        // Roblox reads RobloxCookies.dat at startup. If we hide it before
-        // launching, the new window comes up at the login screen while the
-        // clients already running keep their sessions in memory. We keep the
-        // file hidden until the new window has actually reached its login
-        // screen, then put it back so your saved account still works next time.
-        string cookie = Path.Combine(
-            Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData),
-            "Roblox\\LocalStorage\\RobloxCookies.dat");
-        string held = cookie + ".mrhold";
-        bool moved = false;
-
-        var existing = new System.Collections.Generic.HashSet<int>();
+        var existing = new HashSet<int>();
         foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
             existing.Add(p.Id);
+
+        string cookie = CookiePath();
+        string held = cookie + ".mrhold";
+        bool moved = false;
 
         try
         {
@@ -750,48 +1204,27 @@ internal sealed class ControllerForm : Form
                 }
             }
 
-            try
-            {
-                ProcessStartInfo info = new ProcessStartInfo();
-                info.FileName = player;
-                info.Arguments = "-app";
-                info.WorkingDirectory = playerDir;
-                info.UseShellExecute = false;
-                Process.Start(info);
-                AppendLog(freshLogin
-                    ? "Opening a new window at the login screen..."
-                    : "Opened your Roblox window (saved account).");
-            }
-            catch (Exception ex)
-            {
-                AppendLog("Launch failed: " + ex.Message);
-                try
-                {
-                    ProcessStartInfo info = new ProcessStartInfo(player, "-app");
-                    info.WorkingDirectory = playerDir;
-                    info.UseShellExecute = true;
-                    Process.Start(info);
-                    AppendLog("Retried with shell launch.");
-                }
-                catch (Exception ex2)
-                {
-                    AppendLog("Could not start Roblox: " + ex2.Message);
-                    LaunchStoreFallback();
-                }
-            }
+            StartPlayer(player, Path.GetDirectoryName(player));
+            AppendLog(freshLogin
+                ? "Opening a new window at the login screen..."
+                : "Opened your Roblox window (saved account).");
 
-            // Wait until the brand-new client shows a window (it has reached
-            // the login screen by then). Only after that do we restore the
-            // cookie, so the new instance can't pick the old session back up.
             if (moved)
             {
-                if (WaitForNewWindow(existing, 60))
+                int newPid;
+                if (WaitForNewWindow(existing, 60, out newPid))
+                {
+                    _nickByPid[newPid] = freshLogin
+                        ? "New login #" + newPid
+                        : "Saved login";
                     AppendLog("Login screen ready. Sign into another account.");
+                    BeginInvoke((MethodInvoker)delegate { RefreshStatus(); });
+                }
                 else
-                    AppendLog("New window is taking a while; sign in when it "
-                        + "appears.");
-                // Small extra margin past the auth read.
-                System.Threading.Thread.Sleep(3000);
+                {
+                    AppendLog("New window is taking a while; sign in when it appears.");
+                }
+                Thread.Sleep(3000);
             }
         }
         finally
@@ -812,10 +1245,98 @@ internal sealed class ControllerForm : Form
         }
     }
 
-    // Polls for a RobloxPlayerBeta process that didn't exist before the launch
-    // and now has a visible main window. Returns true once found.
+    private void StartPlayer(string player, string playerDir)
+    {
+        try
+        {
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = player;
+            info.Arguments = "-app";
+            info.WorkingDirectory = playerDir;
+            info.UseShellExecute = false;
+            Process.Start(info);
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Launch failed: " + ex.Message);
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(player, "-app");
+                info.WorkingDirectory = playerDir;
+                info.UseShellExecute = true;
+                Process.Start(info);
+                AppendLog("Retried with shell launch.");
+            }
+            catch (Exception ex2)
+            {
+                AppendLog("Could not start Roblox: " + ex2.Message);
+                LaunchStoreFallback();
+            }
+        }
+    }
+
+    // Types login, tab, password, enter into the fresh login window.
+    // ponytail: SendKeys is brittle against Roblox UI changes; if it stops
+    // landing, disable autoType in Settings and sign in by hand.
+    private void AutoTypeLogin(string login, string password)
+    {
+        try
+        {
+            int pid;
+            if (!FocusedRobloxPid(out pid))
+                return;
+            SetForegroundWindow(_focusedWindowHandle);
+            Thread.Sleep(400);
+            SendKeys.SendWait(login);
+            SendKeys.SendWait("{TAB}");
+            Thread.Sleep(150);
+            SendKeys.SendWait(password);
+            Thread.Sleep(150);
+            SendKeys.SendWait("{ENTER}");
+            AppendLog("Auto-typed the login for you.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Auto-type failed (" + ex.Message + "); sign in by hand.");
+        }
+    }
+
+    private IntPtr _focusedWindowHandle;
+
+    private bool FocusedRobloxPid(out int pid)
+    {
+        foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
+        {
+            try
+            {
+                p.Refresh();
+                if (p.MainWindowHandle != IntPtr.Zero
+                    && !string.IsNullOrEmpty(p.MainWindowTitle))
+                {
+                    pid = p.Id;
+                    _focusedWindowHandle = p.MainWindowHandle;
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+        pid = 0;
+        return false;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr PostMessage(IntPtr hWnd, int msg,
+        IntPtr wParam, IntPtr lParam);
+
+    private const int WmClose = 0x0010;
+
     private static bool WaitForNewWindow(
-        System.Collections.Generic.HashSet<int> existing, int timeoutSeconds)
+        HashSet<int> existing, int timeoutSeconds, out int newPid)
     {
         DateTime deadline = DateTime.Now.AddSeconds(timeoutSeconds);
         while (DateTime.Now < deadline)
@@ -829,14 +1350,18 @@ internal sealed class ControllerForm : Form
                     p.Refresh();
                     if (p.MainWindowHandle != IntPtr.Zero
                         && !string.IsNullOrEmpty(p.MainWindowTitle))
+                    {
+                        newPid = p.Id;
                         return true;
+                    }
                 }
                 catch
                 {
                 }
             }
-            System.Threading.Thread.Sleep(1000);
+            Thread.Sleep(1000);
         }
+        newPid = 0;
         return false;
     }
 
@@ -863,32 +1388,17 @@ internal sealed class ControllerForm : Form
 
     private const long MinPlayerBytes = 5L * 1024 * 1024;
 
-    private static string SettingsDir
-    {
-        get
-        {
-            return Path.Combine(
-                Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData),
-                "MultiRoblox");
-        }
-    }
-
-    private static string SettingsFile
-    {
-        get { return Path.Combine(SettingsDir, "player.txt"); }
-    }
-
     private static string LoadSavedPlayerPath()
     {
         try
         {
-            if (!File.Exists(SettingsFile))
+            string path = Path.Combine(Store.Dir, "player.txt");
+            if (!File.Exists(path))
                 return null;
-            string path = File.ReadAllText(SettingsFile).Trim();
+            string value = File.ReadAllText(path).Trim();
             string ignored;
-            if (ValidatePlayerExe(path, out ignored))
-                return path;
+            if (ValidatePlayerExe(value, out ignored))
+                return value;
         }
         catch
         {
@@ -900,8 +1410,8 @@ internal sealed class ControllerForm : Form
     {
         try
         {
-            Directory.CreateDirectory(SettingsDir);
-            File.WriteAllText(SettingsFile, path.Trim());
+            Directory.CreateDirectory(Store.Dir);
+            File.WriteAllText(Path.Combine(Store.Dir, "player.txt"), path.Trim());
         }
         catch
         {
@@ -946,7 +1456,6 @@ internal sealed class ControllerForm : Form
         return true;
     }
 
-    // Picks a saved path first, then scans common install locations.
     private static string ResolvePlayerPath()
     {
         string saved = LoadSavedPlayerPath();
@@ -980,7 +1489,6 @@ internal sealed class ControllerForm : Form
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Paths from Roblox clients already running (most reliable).
         foreach (Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
         {
             string path = SafePath(proc);
@@ -995,7 +1503,6 @@ internal sealed class ControllerForm : Form
         string progFilesX86 = Environment.GetFolderPath(
             Environment.SpecialFolder.ProgramFilesX86);
 
-        // Standard roblox.com installer + Bloxstrap / Fishstrap / Voidstrap mirrors.
         string[] versionRoots = {
             Path.Combine(local, "Roblox", "Versions"),
             Path.Combine(local, "Bloxstrap", "Roblox", "Versions"),
@@ -1017,7 +1524,6 @@ internal sealed class ControllerForm : Form
             }
         }
 
-        // Custom paths from bootstrapper JSON settings (if any).
         foreach (string path in ReadPlayerPathsFromJson(
             Path.Combine(local, "Bloxstrap", "Settings.json")))
         {
@@ -1037,7 +1543,6 @@ internal sealed class ControllerForm : Form
                 yield return path;
         }
 
-        // Registry (legacy / some installs).
         foreach (string path in ReadRegistryPlayerPaths())
         {
             if (seen.Add(path))
@@ -1084,7 +1589,6 @@ internal sealed class ControllerForm : Form
             yield break;
         }
 
-        // Pull any …RobloxPlayerBeta.exe path embedded in bootstrapper settings.
         MatchCollection matches = Regex.Matches(
             text,
             @"[A-Za-z]:\\(?:[^""\\\r\n]+\\)*RobloxPlayerBeta\.exe",
@@ -1131,6 +1635,8 @@ internal sealed class ControllerForm : Form
         return paths;
     }
 
+    // ----- Stop / close ---------------------------------------------------
+
     private void OnStopClick(object sender, EventArgs e)
     {
         int killed = StopAllPlayers();
@@ -1138,28 +1644,89 @@ internal sealed class ControllerForm : Form
         RefreshStatus();
     }
 
+    // Close one client by pid: polite WM_CLOSE first (saves settings),
+    // then Kill as a fallback.
+    private void CloseClient(int pid)
+    {
+        try
+        {
+            Process p = Process.GetProcessById(pid);
+            if (p == null || p.HasExited)
+                return;
+            if (p.MainWindowHandle != IntPtr.Zero)
+            {
+                PostMessage(p.MainWindowHandle, WmClose, IntPtr.Zero, IntPtr.Zero);
+                if (p.WaitForExit(5000))
+                {
+                    AppendLog("Closed client " + pid + ".");
+                    RefreshStatus();
+                    return;
+                }
+            }
+            p.Kill();
+            AppendLog("Force-stopped client " + pid + ".");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("Could not close client " + pid + ": " + ex.Message);
+        }
+        RefreshStatus();
+    }
+
     private static int StopAllPlayers()
     {
+        bool graceful = Store.GetBool(Store.LoadSettings(), "gracefulClose", true);
         int killed = 0;
+        List<Process> remaining = new List<Process>();
         foreach (Process process in
             Process.GetProcessesByName("RobloxPlayerBeta"))
         {
             try
             {
-                process.Kill();
+                if (process.HasExited)
+                    continue;
+                if (graceful && process.MainWindowHandle != IntPtr.Zero)
+                {
+                    PostMessage(process.MainWindowHandle, WmClose,
+                        IntPtr.Zero, IntPtr.Zero);
+                    remaining.Add(process);
+                }
+                else
+                {
+                    process.Kill();
+                }
                 killed++;
             }
             catch
             {
             }
         }
-        if (killed > 0)
+
+        if (remaining.Count > 0)
         {
-            // Give Windows a moment to release the named Event/Mutex.
-            Thread.Sleep(800);
+            // Grace period: whoever exits politely is fine, the rest get killed.
+            Thread.Sleep(3000);
+            foreach (Process p in remaining)
+            {
+                try
+                {
+                    if (!p.HasExited)
+                        p.Kill();
+                }
+                catch
+                {
+                }
+            }
         }
+        foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
+            try { p.Dispose(); } catch { }
+
+        if (killed > 0)
+            Thread.Sleep(800);
         return killed;
     }
+
+    // ----- Status refresh ---------------------------------------------------
 
     private void OnTimerTick(object sender, EventArgs e)
     {
@@ -1174,18 +1741,58 @@ internal sealed class ControllerForm : Form
 
     private static int CountPlayers()
     {
-        return Process.GetProcessesByName("RobloxPlayerBeta").Length;
+        int n = 0;
+        foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
+        {
+            try
+            {
+                if (!p.HasExited)
+                    n++;
+                p.Dispose();
+            }
+            catch
+            {
+                n++;
+            }
+        }
+        return n;
     }
 
+    // Rebuild the client list from live processes only. Exited processes are
+    // dropped and their handles disposed, so rows always match reality.
     private void RefreshStatus()
     {
-        Process[] players = Process.GetProcessesByName("RobloxPlayerBeta");
+        var live = new List<Process>();
+        foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
+        {
+            bool exited = false;
+            try
+            {
+                exited = p.HasExited;
+            }
+            catch
+            {
+            }
+            if (exited)
+            {
+                try { p.Dispose(); } catch { }
+                _expandedPids.Remove(p.Id);
+            }
+            else
+            {
+                live.Add(p);
+            }
+        }
+        live.Sort(delegate (Process a, Process b)
+        {
+            return a.Id.CompareTo(b.Id);
+        });
 
-        _countLabel.Text = players.Length == 1
-            ? "1 instance"
-            : players.Length + " instances";
-        _countLabel.ForeColor = players.Length > 0 ? AccentColor2 : MutedColor;
-        _countLabel.BackColor = players.Length > 0
+        _countLabel.Text = live.Count == 1
+            ? "1 client"
+            : live.Count + " clients";
+        _countLabel.ForeColor = live.Count > 0 ? AccentColor2 : MutedColor;
+        _countLabel.BackColor = live.Count > 0
             ? Color.FromArgb(36, 56, 152, 255)
             : PanelColor;
 
@@ -1195,10 +1802,16 @@ internal sealed class ControllerForm : Form
             ? Color.FromArgb(36, 72, 210, 140)
             : Color.FromArgb(36, 240, 110, 120);
 
+        // Remember previous selection so refresh doesn't steal it.
+        int selectedPid = 0;
+        if (_clientList.SelectedItems.Count > 0)
+            int.TryParse(_clientList.SelectedItems[0].SubItems[2].Text,
+                out selectedPid);
+
         _clientList.BeginUpdate();
         _clientList.Items.Clear();
         int index = 1;
-        foreach (Process process in players)
+        foreach (Process process in live)
         {
             string path = SafePath(process);
             string kind = path != null
@@ -1208,11 +1821,13 @@ internal sealed class ControllerForm : Form
                 : (path == null ? "Roblox" : "Classic");
 
             string uptime = "";
+            DateTime started = DateTime.MinValue;
             try
             {
-                TimeSpan up = DateTime.Now - process.StartTime;
+                started = process.StartTime;
+                TimeSpan up = DateTime.Now - started;
                 uptime = up.Hours > 0
-                    ? string.Format("{0}h {1}m {2}s", up.Hours, up.Minutes, up.Seconds)
+                    ? string.Format("{0}h {1}m", up.Hours, up.Minutes)
                     : string.Format("{0}m {1}s", up.Minutes, up.Seconds);
             }
             catch
@@ -1220,12 +1835,65 @@ internal sealed class ControllerForm : Form
                 uptime = "-";
             }
 
-            ListViewItem item = new ListViewItem(index.ToString());
+            string nick;
+            if (!_nickByPid.TryGetValue(process.Id, out nick) || nick == null)
+                nick = "Roblox client";
+            else if (nick.Length > 32)
+                nick = nick.Substring(0, 32) + "…";
+
+            ListViewItem item = new ListViewItem(
+                _expandedPids.Contains(process.Id) ? "▾" : "▸");
+            item.SubItems.Add(nick);
             item.SubItems.Add(process.Id.ToString());
             item.SubItems.Add(kind);
             item.SubItems.Add(uptime);
             _clientList.Items.Add(item);
+
+            if (_expandedPids.Contains(process.Id))
+            {
+                string title = "";
+                try { title = process.MainWindowTitle; } catch { }
+                if (string.IsNullOrEmpty(title)) title = "-";
+
+                ListViewItem d1 = new ListViewItem("└  path");
+                d1.SubItems.Add(ShortPath(path ?? "-"));
+                d1.SubItems.Add("");
+                d1.SubItems.Add("");
+                d1.SubItems.Add("");
+                _clientList.Items.Add(d1);
+
+                ListViewItem d2 = new ListViewItem("└  window");
+                d2.SubItems.Add(title.Length > 60
+                    ? title.Substring(0, 60) + "…" : title);
+                d2.SubItems.Add("");
+                d2.SubItems.Add("");
+                d2.SubItems.Add("");
+                _clientList.Items.Add(d2);
+
+                ListViewItem d3 = new ListViewItem("└  started");
+                d3.SubItems.Add(started == DateTime.MinValue
+                    ? "-" : started.ToString("dd MMM HH:mm:ss"));
+                d3.SubItems.Add("");
+                d3.SubItems.Add("");
+                d3.SubItems.Add("");
+                _clientList.Items.Add(d3);
+            }
+
             index++;
+        }
+
+        // Restore selection.
+        if (selectedPid != 0)
+        {
+            foreach (ListViewItem it in _clientList.Items)
+            {
+                int pid;
+                if (int.TryParse(it.SubItems[2].Text, out pid) && pid == selectedPid)
+                {
+                    it.Selected = true;
+                    break;
+                }
+            }
         }
         _clientList.EndUpdate();
     }
@@ -1258,18 +1926,884 @@ internal sealed class ControllerForm : Form
     private void OnClosing(object sender, FormClosingEventArgs e)
     {
         _timer.Stop();
-        // Releasing the mutexes returns Roblox to single-instance mode.
         ReleaseGuardHandles();
+    }
+}
+
+// ----- Account model + storage ----------------------------------------
+
+internal sealed class Account
+{
+    public string Nickname = "";   // shown in the UI (usually the Roblox username)
+    public string Login = "";      // account login for auto-typing
+    public string Password = "";
+    public string Cookie = "";     // raw .ROBLOSECURITY value (optional)
+    public string DatFile = "";    // captured RobloxCookies.dat snapshot (optional)
+    public string PrivateLink = ""; // private server share link (optional)
+
+    public override string ToString()
+    {
+        return DisplayName();
+    }
+
+    public string DisplayName()
+    {
+        if (!string.IsNullOrEmpty(Nickname))
+            return Nickname;
+        if (!string.IsNullOrEmpty(Login))
+            return Login;
+        return "Account";
+    }
+}
+
+// Plain-text storage under %LOCALAPPDATA%\MultiRoblox.
+// ponytail: accounts.txt is tab-separated plain text with passwords in it —
+// fine for a local personal tool; switch to DPAPI-protected storage if this
+// is ever shared between users.
+internal static class Store
+{
+    public static string Dir
+    {
+        get
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData),
+                "MultiRoblox");
+        }
+    }
+
+    public static string AccountsDir
+    {
+        get { return Path.Combine(Dir, "accounts"); }
+    }
+
+    private static string AccountsFile
+    {
+        get { return Path.Combine(Dir, "accounts.txt"); }
+    }
+
+    private static string SettingsFile
+    {
+        get { return Path.Combine(Dir, "settings.txt"); }
+    }
+
+    public static List<Account> LoadAccounts()
+    {
+        var list = new List<Account>();
+        try
+        {
+            if (!File.Exists(AccountsFile))
+                return list;
+            foreach (string raw in File.ReadAllLines(AccountsFile))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#"))
+                    continue;
+                string[] f = line.Split('\t');
+                var a = new Account();
+                if (f.Length > 0) a.Nickname = Unescape(f[0]);
+                if (f.Length > 1) a.Login = Unescape(f[1]);
+                if (f.Length > 2) a.Password = Unescape(f[2]);
+                if (f.Length > 3) a.Cookie = Unescape(f[3]);
+                if (f.Length > 4) a.DatFile = Unescape(f[4]);
+                if (f.Length > 5) a.PrivateLink = Unescape(f[5]);
+                list.Add(a);
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
+    public static void SaveAccounts(List<Account> accounts)
+    {
+        Directory.CreateDirectory(Dir);
+        var sb = new StringBuilder();
+        sb.AppendLine("# nickname<TAB>login<TAB>password<TAB>cookie<TAB>datfile");
+        foreach (Account a in accounts)
+        {
+            sb.AppendLine(Escape(a.Nickname) + "\t" + Escape(a.Login) + "\t"
+                + Escape(a.Password) + "\t" + Escape(a.Cookie)
+                + "\t" + Escape(a.DatFile) + "\t" + Escape(a.PrivateLink));
+        }
+        File.WriteAllText(AccountsFile, sb.ToString());
+    }
+
+    public static Dictionary<string, string> LoadSettings()
+    {
+        var map = new Dictionary<string, string>();
+        try
+        {
+            if (!File.Exists(SettingsFile))
+                return map;
+            foreach (string raw in File.ReadAllLines(SettingsFile))
+            {
+                string line = raw.Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0)
+                    continue;
+                map[line.Substring(0, eq)] = line.Substring(eq + 1);
+            }
+        }
+        catch
+        {
+        }
+        return map;
+    }
+
+    public static void SaveSettings(Dictionary<string, string> map)
+    {
+        Directory.CreateDirectory(Dir);
+        var sb = new StringBuilder();
+        foreach (KeyValuePair<string, string> kv in map)
+            sb.AppendLine(kv.Key + "=" + kv.Value);
+        File.WriteAllText(SettingsFile, sb.ToString());
+    }
+
+    public static bool GetBool(Dictionary<string, string> map, string key,
+        bool fallback)
+    {
+        string v;
+        if (!map.TryGetValue(key, out v))
+            return fallback;
+        return v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static int GetInt(Dictionary<string, string> map, string key,
+        int fallback)
+    {
+        string v;
+        if (!map.TryGetValue(key, out v))
+            return fallback;
+        int n;
+        if (int.TryParse(v, out n))
+            return n;
+        return fallback;
+    }
+
+    private static string Escape(string s)
+    {
+        if (string.IsNullOrEmpty(s))
+            return "";
+        return s.Replace("\\", "\\\\").Replace("\t", "\\t")
+            .Replace("\n", "\\n").Replace("\r", "");
+    }
+
+    private static string Unescape(string s)
+    {
+        if (string.IsNullOrEmpty(s))
+            return "";
+        var sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c == '\\' && i + 1 < s.Length)
+            {
+                i++;
+                char n = s[i];
+                if (n == 't') sb.Append('\t');
+                else if (n == 'n') sb.Append('\n');
+                else sb.Append(n);
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+}
+
+// ----- Accounts dialog ---------------------------------------------------
+
+internal sealed class AccountsForm : Form
+{
+    private readonly ListView _list = new ListView();
+    private readonly Button _addButton = new Button();
+    private readonly Button _editButton = new Button();
+    private readonly Button _deleteButton = new Button();
+    private readonly Button _bulkButton = new Button();
+    private readonly Button _captureButton = new Button();
+    private readonly Button _closeButton = new Button();
+
+    public AccountsForm()
+    {
+        Text = "Accounts";
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(560, 420);
+        BackColor = Color.FromArgb(14, 16, 22);
+        ForeColor = Color.FromArgb(236, 239, 246);
+        Font = new Font("Segoe UI", 9.25f);
+
+        _list.View = View.Details;
+        _list.FullRowSelect = true;
+        _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        _list.BorderStyle = BorderStyle.None;
+        _list.BackColor = Color.FromArgb(26, 30, 40);
+        _list.ForeColor = Color.FromArgb(236, 239, 246);
+        _list.Font = new Font("Segoe UI", 9.5f);
+        _list.Dock = DockStyle.Fill;
+        _list.Columns.Add("Nickname", 140);
+        _list.Columns.Add("Login", 130);
+        _list.Columns.Add("Password", 90);
+        _list.Columns.Add("Cookie", 70);
+        _list.Columns.Add("Dat", 50);
+        _list.Resize += delegate
+        {
+            int w = _list.ClientSize.Width;
+            _list.Columns[0].Width = (int)(w * 0.30);
+            _list.Columns[1].Width = (int)(w * 0.26);
+            _list.Columns[2].Width = (int)(w * 0.16);
+            _list.Columns[3].Width = (int)(w * 0.16);
+            _list.Columns[4].Width = (int)(w * 0.12);
+        };
+
+        Panel buttons = new Panel();
+        buttons.Dock = DockStyle.Bottom;
+        buttons.Height = 52;
+        buttons.BackColor = Color.FromArgb(14, 16, 22);
+        buttons.Padding = new Padding(12, 10, 12, 10);
+
+        _addButton.Text = "Add";
+        _editButton.Text = "Edit";
+        _deleteButton.Text = "Delete";
+        _bulkButton.Text = "Paste many…";
+        _captureButton.Text = "Capture current login";
+        _closeButton.Text = "Close";
+        Button[] all = { _addButton, _editButton, _deleteButton, _bulkButton,
+            _captureButton, _closeButton };
+        int x = 12;
+        foreach (Button b in all)
+        {
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 39, 52);
+            b.BackColor = Color.FromArgb(26, 30, 40);
+            b.ForeColor = Color.FromArgb(236, 239, 246);
+            b.Font = new Font("Segoe UI Semibold", 9f);
+            b.Cursor = Cursors.Hand;
+            b.Height = 32;
+            b.Location = new Point(x, 10);
+            x += b.Width + 8;
+            buttons.Controls.Add(b);
+        }
+        _closeButton.Click += delegate { Close(); };
+        _addButton.Click += OnAdd;
+        _editButton.Click += OnEdit;
+        _deleteButton.Click += OnDelete;
+        _bulkButton.Click += OnBulk;
+        _captureButton.Click += OnCapture;
+
+        Controls.Add(_list);
+        Controls.Add(buttons);
+
+        Reload();
+    }
+
+    private void Reload()
+    {
+        _list.BeginUpdate();
+        _list.Items.Clear();
+        foreach (Account a in Store.LoadAccounts())
+        {
+            ListViewItem it = new ListViewItem(a.DisplayName());
+            it.SubItems.Add(a.Login);
+            it.SubItems.Add(string.IsNullOrEmpty(a.Password) ? "-" : "••••••");
+            it.SubItems.Add(string.IsNullOrEmpty(a.Cookie) ? "-" : "yes");
+            it.SubItems.Add(string.IsNullOrEmpty(a.DatFile) ? "-" : "yes");
+            it.Tag = a;
+            _list.Items.Add(it);
+        }
+        _list.EndUpdate();
+    }
+
+    private Account Selected()
+    {
+        return _list.SelectedItems.Count > 0
+            ? _list.SelectedItems[0].Tag as Account : null;
+    }
+
+    private void OnAdd(object sender, EventArgs e)
+    {
+        using (AccountEditForm f = new AccountEditForm(null))
+        {
+            if (f.ShowDialog(this) == DialogResult.OK)
+                Reload();
+        }
+    }
+
+    private void OnEdit(object sender, EventArgs e)
+    {
+        Account a = Selected();
+        if (a == null)
+            return;
+        using (AccountEditForm f = new AccountEditForm(a))
+        {
+            if (f.ShowDialog(this) == DialogResult.OK)
+                Reload();
+        }
+    }
+
+    private void OnDelete(object sender, EventArgs e)
+    {
+        Account a = Selected();
+        if (a == null)
+            return;
+        if (MessageBox.Show(this, "Delete account \"" + a.DisplayName()
+            + "\"?", "Accounts", MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        List<Account> accounts = Store.LoadAccounts();
+        accounts.RemoveAll(delegate (Account x)
+        {
+            return ReferenceEquals(x, a) || (x.Nickname == a.Nickname
+                && x.Login == a.Login);
+        });
+        Store.SaveAccounts(accounts);
+        Reload();
+    }
+
+    private void OnBulk(object sender, EventArgs e)
+    {
+        using (BulkAddForm f = new BulkAddForm())
+        {
+            if (f.ShowDialog(this) == DialogResult.OK)
+                Reload();
+        }
+    }
+
+    private void OnCapture(object sender, EventArgs e)
+    {
+        string cookie = Path.Combine(
+            Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData),
+            "Roblox\\LocalStorage\\RobloxCookies.dat");
+        if (!File.Exists(cookie))
+        {
+            MessageBox.Show(this,
+                "No RobloxCookies.dat found. Sign into Roblox once, then try again.",
+                "Accounts", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        string nickname = InputBox.Show(this, "Capture current login",
+            "Nickname for this account:", "");
+        if (nickname == null)
+            return;
+        if (nickname.Trim().Length == 0)
+            nickname = "Account";
+
+        Directory.CreateDirectory(Store.AccountsDir);
+        string safe = MakeFileName(nickname);
+        string target = Path.Combine(Store.AccountsDir, safe + ".dat");
+        try
+        {
+            File.Copy(cookie, target, true);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Could not copy the cookie file: " + ex.Message,
+                "Accounts", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        List<Account> accounts = Store.LoadAccounts();
+        accounts.Add(new Account
+        {
+            Nickname = nickname.Trim(),
+            DatFile = target,
+        });
+        Store.SaveAccounts(accounts);
+        Reload();
+    }
+
+    private static string MakeFileName(string name)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in name)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_'
+                ? c : '_');
+        }
+        return sb.ToString();
+    }
+}
+
+// ----- Account add/edit ---------------------------------------------------
+
+internal sealed class AccountEditForm : Form
+{
+    private readonly TextBox _nick = new TextBox();
+    private readonly TextBox _login = new TextBox();
+    private readonly TextBox _password = new TextBox();
+    private readonly TextBox _cookie = new TextBox();
+    private readonly TextBox _privateLink = new TextBox();
+    private readonly CheckBox _showPassword = new CheckBox();
+    private readonly Account _original;
+
+    public AccountEditForm(Account original)
+    {
+        _original = original;
+        Text = original == null ? "Add account" : "Edit account";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(480, 316);
+        BackColor = Color.FromArgb(14, 16, 22);
+        ForeColor = Color.FromArgb(236, 239, 246);
+        Font = new Font("Segoe UI", 9.25f);
+
+        int y = 18;
+        _nick.Text = original == null ? "" : original.Nickname;
+        _login.Text = original == null ? "" : original.Login;
+        _password.Text = original == null ? "" : original.Password;
+        _cookie.Text = original == null ? "" : original.Cookie;
+        _privateLink.Text = original == null ? "" : original.PrivateLink;
+        _password.UseSystemPasswordChar = true;
+
+        AddRow("Nickname (shown in the client list)", _nick, ref y);
+        AddRow("Login", _login, ref y);
+        AddRow("Password", _password, ref y, true);
+        AddRow(".ROBLOSECURITY cookie (optional)", _cookie, ref y);
+        AddRow("Private server link (optional)", _privateLink, ref y);
+
+        _showPassword.Text = "  Show password";
+        _showPassword.AutoSize = true;
+        _showPassword.ForeColor = Color.FromArgb(138, 146, 164);
+        _showPassword.Location = new Point(20, y + 2);
+        _showPassword.CheckedChanged += delegate
+        {
+            _password.UseSystemPasswordChar = !_showPassword.Checked;
+        };
+        Controls.Add(_showPassword);
+
+        Button ok = new Button();
+        ok.Text = "Save";
+        ok.Size = new Size(110, 32);
+        ok.Location = new Point(ClientSize.Width - 232, ClientSize.Height - 44);
+        ok.FlatStyle = FlatStyle.Flat;
+        ok.FlatAppearance.BorderSize = 0;
+        ok.BackColor = Color.FromArgb(56, 152, 255);
+        ok.ForeColor = Color.White;
+        ok.Font = new Font("Segoe UI Semibold", 9.5f);
+        ok.Cursor = Cursors.Hand;
+        ok.Click += OnSave;
+        Controls.Add(ok);
+
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.Size = new Size(110, 32);
+        cancel.Location = new Point(ClientSize.Width - 116, ClientSize.Height - 44);
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+        cancel.BackColor = Color.FromArgb(26, 30, 40);
+        cancel.ForeColor = Color.FromArgb(236, 239, 246);
+        cancel.Cursor = Cursors.Hand;
+        cancel.DialogResult = DialogResult.Cancel;
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+
+        if (original != null && !string.IsNullOrEmpty(original.DatFile))
+        {
+            Label note = new Label();
+            note.Text = "This account has a captured cookie file — it signs in automatically.";
+            note.ForeColor = Color.FromArgb(72, 210, 140);
+            note.AutoSize = true;
+            note.Location = new Point(20, y + 28);
+            Controls.Add(note);
+            ClientSize = new Size(480, 280);
+            ok.Top = ClientSize.Height - 44;
+            cancel.Top = ok.Top;
+        }
+    }
+
+    private void AddRow(string caption, TextBox box, ref int y, bool withShow = false)
+    {
+        Label l = new Label();
+        l.Text = caption;
+        l.AutoSize = true;
+        l.ForeColor = Color.FromArgb(138, 146, 164);
+        l.Location = new Point(20, y);
+        Controls.Add(l);
+        y += 20;
+        box.Location = new Point(20, y);
+        box.Size = new Size(ClientSize.Width - 40, 26);
+        box.BackColor = Color.FromArgb(26, 30, 40);
+        box.ForeColor = Color.FromArgb(236, 239, 246);
+        box.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(box);
+        y += 34;
+    }
+
+    private void OnSave(object sender, EventArgs e)
+    {
+        List<Account> accounts = Store.LoadAccounts();
+        Account target;
+        if (_original != null)
+        {
+            target = _original;
+        }
+        else
+        {
+            target = new Account();
+            accounts.Add(target);
+        }
+        target.Nickname = _nick.Text.Trim();
+        target.Login = _login.Text.Trim();
+        target.Password = _password.Text;
+        target.Cookie = _cookie.Text.Trim();
+        target.PrivateLink = _privateLink.Text.Trim();
+
+        // Nickname left empty and a cookie pasted? Fetch the real username.
+        if (target.Nickname.Length == 0 && !string.IsNullOrEmpty(target.Cookie))
+            target.Nickname = RobloxApi.FetchUsername(target.Cookie) ?? target.Login;
+
+        Store.SaveAccounts(accounts);
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+}
+
+// ----- Bulk paste -----------------------------------------------------------
+
+// One account per line:  login:password  or  login:password:cookie
+// A bare cookie line (starts with "|WARNING|" or is long base64-ish with
+// _|WARNING:) is stored as a cookie-only account.
+internal sealed class BulkAddForm : Form
+{
+    private readonly TextBox _input = new TextBox();
+
+    public BulkAddForm()
+    {
+        Text = "Paste many accounts";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(560, 320);
+        BackColor = Color.FromArgb(14, 16, 22);
+        ForeColor = Color.FromArgb(236, 239, 246);
+        Font = new Font("Segoe UI", 9.25f);
+
+        Label hint = new Label();
+        hint.Text = "One per line:\r\n  login:password\r\n  login:password:cookie\r\n"
+            + "A bare .ROBLOSECURITY cookie on its own line also works.";
+        hint.ForeColor = Color.FromArgb(138, 146, 164);
+        hint.AutoSize = true;
+        hint.Location = new Point(16, 12);
+        Controls.Add(hint);
+
+        _input.Multiline = true;
+        _input.ScrollBars = ScrollBars.Vertical;
+        _input.BackColor = Color.FromArgb(26, 30, 40);
+        _input.ForeColor = Color.FromArgb(236, 239, 246);
+        _input.BorderStyle = BorderStyle.FixedSingle;
+        _input.Font = new Font("Consolas", 9f);
+        _input.Location = new Point(16, 88);
+        _input.Size = new Size(ClientSize.Width - 32, ClientSize.Height - 140);
+        _input.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
+            | AnchorStyles.Left | AnchorStyles.Right;
+        Controls.Add(_input);
+
+        Button ok = new Button();
+        ok.Text = "Import";
+        ok.Size = new Size(110, 32);
+        ok.Location = new Point(ClientSize.Width - 236, ClientSize.Height - 44);
+        ok.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+        ok.FlatStyle = FlatStyle.Flat;
+        ok.FlatAppearance.BorderSize = 0;
+        ok.BackColor = Color.FromArgb(56, 152, 255);
+        ok.ForeColor = Color.White;
+        ok.Font = new Font("Segoe UI Semibold", 9.5f);
+        ok.Cursor = Cursors.Hand;
+        ok.Click += OnImport;
+        Controls.Add(ok);
+
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.Size = new Size(110, 32);
+        cancel.Location = new Point(ClientSize.Width - 120, ClientSize.Height - 44);
+        cancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+        cancel.BackColor = Color.FromArgb(26, 30, 40);
+        cancel.ForeColor = Color.FromArgb(236, 239, 246);
+        cancel.Cursor = Cursors.Hand;
+        cancel.DialogResult = DialogResult.Cancel;
+        Controls.Add(cancel);
+        CancelButton = cancel;
+    }
+
+    private static bool LooksLikeCookie(string s)
+    {
+        return s.Length > 60 && (s.IndexOf("_|WARNING:", StringComparison.Ordinal) >= 0
+            || s.IndexOf("WARNING: DO NOT SHARE", StringComparison.OrdinalIgnoreCase) >= 0);
+    }
+
+    private void OnImport(object sender, EventArgs e)
+    {
+        List<Account> added = new List<Account>();
+        foreach (string rawLine in _input.Text.Split('\n'))
+        {
+            string line = rawLine.Trim().TrimEnd('\r');
+            if (line.Length == 0 || line.StartsWith("#"))
+                continue;
+
+            var a = new Account();
+            if (LooksLikeCookie(line))
+            {
+                a.Cookie = line;
+            }
+            else
+            {
+                string[] parts = line.Split(':');
+                if (parts.Length >= 3)
+                {
+                    a.Login = parts[0].Trim();
+                    a.Password = parts[1].Trim();
+                    a.Cookie = parts[2].Trim();
+                }
+                else if (parts.Length == 2)
+                {
+                    a.Login = parts[0].Trim();
+                    a.Password = parts[1].Trim();
+                }
+                else
+                {
+                    a.Login = line; // just a login
+                }
+            }
+
+            a.Nickname = a.Login;
+            if (a.Nickname.Length == 0 && !string.IsNullOrEmpty(a.Cookie))
+                a.Nickname = RobloxApi.FetchUsername(a.Cookie) ?? "Account";
+            if (a.Nickname.Length == 0)
+                a.Nickname = "Account";
+            added.Add(a);
+        }
+
+        if (added.Count == 0)
+            return;
+
+        List<Account> accounts = Store.LoadAccounts();
+        accounts.AddRange(added);
+        Store.SaveAccounts(accounts);
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+}
+
+// ----- Settings dialog ---------------------------------------------------
+
+internal sealed class SettingsForm : Form
+{
+    private readonly CheckBox _autoType = new CheckBox();
+    private readonly CheckBox _graceful = new CheckBox();
+    private readonly NumericUpDown _delay = new NumericUpDown();
+    private readonly CheckBox _showLog = new CheckBox();
+
+    public SettingsForm()
+    {
+        Text = "Settings";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(440, 236);
+        BackColor = Color.FromArgb(14, 16, 22);
+        ForeColor = Color.FromArgb(236, 239, 246);
+        Font = new Font("Segoe UI", 9.25f);
+
+        var settings = Store.LoadSettings();
+
+        _autoType.Text = "  Auto-type login and password into new windows";
+        _autoType.AutoSize = true;
+        _autoType.Checked = Store.GetBool(settings, "autoType", true);
+        _autoType.Location = new Point(20, 20);
+
+        _graceful.Text = "  Close Roblox politely first (like the X button)";
+        _graceful.AutoSize = true;
+        _graceful.Checked = Store.GetBool(settings, "gracefulClose", true);
+        _graceful.Location = new Point(20, 50);
+
+        Label delayLabel = new Label();
+        delayLabel.Text = "Delay between Launch All clients (seconds):";
+        delayLabel.AutoSize = true;
+        delayLabel.ForeColor = Color.FromArgb(138, 146, 164);
+        delayLabel.Location = new Point(20, 84);
+
+        _delay.Minimum = 1;
+        _delay.Maximum = 60;
+        _delay.Value = Store.GetInt(settings, "launchDelay", 4);
+        _delay.Location = new Point(20, 106);
+        _delay.Width = 64;
+        _delay.BackColor = Color.FromArgb(26, 30, 40);
+        _delay.ForeColor = Color.FromArgb(236, 239, 246);
+        _delay.BorderStyle = BorderStyle.FixedSingle;
+
+        _showLog.Text = "  Hide the activity log";
+        _showLog.AutoSize = true;
+        _showLog.Checked = Store.GetBool(settings, "hideLog", false);
+        _showLog.Location = new Point(20, 144);
+
+        Controls.Add(_autoType);
+        Controls.Add(_graceful);
+        Controls.Add(delayLabel);
+        Controls.Add(_delay);
+        Controls.Add(_showLog);
+
+        Button ok = new Button();
+        ok.Text = "Save";
+        ok.Size = new Size(110, 32);
+        ok.Location = new Point(ClientSize.Width - 236, ClientSize.Height - 44);
+        ok.FlatStyle = FlatStyle.Flat;
+        ok.FlatAppearance.BorderSize = 0;
+        ok.BackColor = Color.FromArgb(56, 152, 255);
+        ok.ForeColor = Color.White;
+        ok.Font = new Font("Segoe UI Semibold", 9.5f);
+        ok.Cursor = Cursors.Hand;
+        ok.Click += OnSave;
+        Controls.Add(ok);
+
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.Size = new Size(110, 32);
+        cancel.Location = new Point(ClientSize.Width - 120, ClientSize.Height - 44);
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+        cancel.BackColor = Color.FromArgb(26, 30, 40);
+        cancel.ForeColor = Color.FromArgb(236, 239, 246);
+        cancel.Cursor = Cursors.Hand;
+        cancel.DialogResult = DialogResult.Cancel;
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+
+    private void OnSave(object sender, EventArgs e)
+    {
+        var settings = Store.LoadSettings();
+        settings["autoType"] = _autoType.Checked ? "1" : "0";
+        settings["gracefulClose"] = _graceful.Checked ? "1" : "0";
+        settings["launchDelay"] = ((int)_delay.Value).ToString();
+        settings["hideLog"] = _showLog.Checked ? "1" : "0";
+        Store.SaveSettings(settings);
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+}
+
+// ----- Input box ------------------------------------------------------------
+
+internal sealed class InputBox : Form
+{
+    private readonly TextBox _box = new TextBox();
+    public string Value { get { return _box.Text; } }
+
+    private InputBox(string title, string caption, string initial)
+    {
+        Text = title;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MinimizeBox = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(380, 120);
+        BackColor = Color.FromArgb(14, 16, 22);
+        ForeColor = Color.FromArgb(236, 239, 246);
+        Font = new Font("Segoe UI", 9.25f);
+
+        Label l = new Label();
+        l.Text = caption;
+        l.AutoSize = true;
+        l.ForeColor = Color.FromArgb(138, 146, 164);
+        l.Location = new Point(16, 14);
+        Controls.Add(l);
+
+        _box.Text = initial;
+        _box.Location = new Point(16, 38);
+        _box.Size = new Size(348, 26);
+        _box.BackColor = Color.FromArgb(26, 30, 40);
+        _box.ForeColor = Color.FromArgb(236, 239, 246);
+        _box.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(_box);
+
+        Button ok = new Button();
+        ok.Text = "OK";
+        ok.Size = new Size(90, 30);
+        ok.Location = new Point(188, 74);
+        ok.FlatStyle = FlatStyle.Flat;
+        ok.FlatAppearance.BorderSize = 0;
+        ok.BackColor = Color.FromArgb(56, 152, 255);
+        ok.ForeColor = Color.White;
+        ok.DialogResult = DialogResult.OK;
+        Controls.Add(ok);
+
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.Size = new Size(90, 30);
+        cancel.Location = new Point(284, 74);
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+        cancel.BackColor = Color.FromArgb(26, 30, 40);
+        cancel.ForeColor = Color.FromArgb(236, 239, 246);
+        cancel.DialogResult = DialogResult.Cancel;
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+
+    public static string Show(IWin32Window owner, string title,
+        string caption, string initial)
+    {
+        using (InputBox box = new InputBox(title, caption, initial))
+        {
+            if (box.ShowDialog(owner) == DialogResult.OK)
+                return box.Value;
+            return null;
+        }
+    }
+}
+
+// ----- Roblox username lookup ----------------------------------------------
+
+internal static class RobloxApi
+{
+    // Resolves the Roblox username behind a .ROBLOSECURITY cookie.
+    // Returns null when the cookie is invalid or the request fails.
+    public static string FetchUsername(string cookie)
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (WebClient web = new WebClient())
+            {
+                web.Headers.Add("User-Agent", "MultiRoblox");
+                web.Headers.Add("Cookie", ".ROBLOSECURITY=" + cookie);
+                string json = web.UploadString(
+                    "https://users.roblox.com/v1/users/authenticated", "");
+                Match m = Regex.Match(json, "\"name\"\\s*:\\s*\"([^\"]+)\"");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+        }
+        catch
+        {
+            return null;
+        }
     }
 }
 
 internal static class Program
 {
-    // Groups the window under one pinned Start Menu / taskbar identity so
-    // Windows picks our embedded multi-size icon instead of a generic one.
     private const string AppUserModelId = "AlmazIsDev.MultiRoblox";
 
-    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
 
     [STAThread]
