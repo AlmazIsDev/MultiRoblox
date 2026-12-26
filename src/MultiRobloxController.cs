@@ -85,7 +85,6 @@ internal sealed class ControllerForm : Form
         _clientList.FullRowSelect = true;
         _clientList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
         _clientList.Dock = DockStyle.Fill;
-        _clientList.Padding = new Padding(24, 8, 24, 0);
         _clientList.BackColor = BackColorDark;
         _clientList.ForeColor = TextColor;
         _clientList.BorderStyle = BorderStyle.None;
@@ -101,16 +100,16 @@ internal sealed class ControllerForm : Form
         _clientList.Columns.Add("Uptime", 90);
         _clientList.MouseDoubleClick += OnListDoubleClick;
         _clientList.MouseDown += OnListMouseDown;
-        Controls.Add(_clientList);
 
+        // Layout: WinForms docks in REVERSE z-order (last added wins its
+        // edge first). Add order: Fill content, Bottom controls, Top bar.
         Panel listPad = new Panel();
         listPad.Dock = DockStyle.Fill;
-        listPad.Padding = new Padding(24, 8, 24, 0);
         listPad.BackColor = BackColorDark;
+        listPad.Padding = new Padding(16, 12, 16, 8);
+        _clientList.Parent = listPad;
         listPad.Controls.Add(_clientList);
-        _clientList.Dock = DockStyle.Fill;
-        Controls.Remove(_clientList);
-        listPad.Controls.Add(_clientList);
+        Controls.Add(listPad);
 
         _log.Multiline = true;
         _log.ReadOnly = true;
@@ -122,6 +121,7 @@ internal sealed class ControllerForm : Form
         _log.ForeColor = Color.FromArgb(130, 210, 170);
         _log.Font = new Font("Consolas", 8.5f);
         Controls.Add(_log);
+        _log.BringToFront();
 
         _playerLink.AutoSize = false;
         _playerLink.Height = 28;
@@ -131,19 +131,19 @@ internal sealed class ControllerForm : Form
         _playerLink.VisitedLinkColor = AccentColor2;
         _playerLink.LinkBehavior = LinkBehavior.HoverUnderline;
         _playerLink.Font = new Font("Segoe UI", 8.75f);
-        _playerLink.Padding = new Padding(24, 6, 4, 0);
+        _playerLink.Padding = new Padding(16, 6, 4, 0);
         _playerLink.BackColor = BackColorDark;
         _playerLink.LinkClicked += OnPlayerLinkClick;
         Controls.Add(_playerLink);
-        // Dock order follows reverse z-order: the top bar must sit at the
-        // BACK of the z-order (index 0) so Dock=Top claims space before the
-        // Fill panel; otherwise the list fills the whole window and the
-        // header is invisible.
+        _playerLink.BringToFront();
+
+        Controls.Add(_topBar);
+        // Dock layout is applied from the END of the Controls collection
+        // backwards, so the top bar must be LAST in the collection —
+        // SendToBack does that — to claim the top edge before the Fill
+        // panel takes the rest. BringToFront here would make it dock last
+        // and the list would cover it.
         _topBar.SendToBack();
-        _clientList.Parent.SendToBack();
-        _playerLink.SendToBack();
-        _log.SendToBack();
-        _topBar.BringToFront();
 
         _rowMenu.MenuItems.Add("Close this client", OnCloseRow);
         _rowMenu.MenuItems.Add("Join private server…", OnJoinPrivateRow);
@@ -167,8 +167,9 @@ internal sealed class ControllerForm : Form
         _topBar.Height = 132;
         _topBar.BackColor = Color.FromArgb(18, 22, 32);
         _topBar.Paint += OnTopBarPaint;
-        Controls.Add(_topBar);
-        _topBar.BringToFront();
+        // Added to Controls by the constructor AFTER the Fill/Bottom
+        // panels, then brought to front — that puts it at the FRONT of the
+        // z-order, which docks LAST and keeps the top edge for itself.
 
         Label title = new Label();
         title.Text = "MultiRoblox";
@@ -1066,10 +1067,12 @@ internal sealed class ControllerForm : Form
             "Roblox\\LocalStorage\\RobloxCookies.dat");
     }
 
-    // Launch one client for a stored account. If the account has a captured
-    // RobloxCookies.dat snapshot, swap it in so the client signs in by itself.
-    // Otherwise open a blank login window and (optionally) auto-type the
-    // saved login and password.
+    // Launch one client for a stored account. Sign-in strategies, best first:
+    // 1. captured RobloxCookies.dat snapshot -> swap it in;
+    // 2. raw .ROBLOSECURITY cookie -> build a RobloxCookies.dat around it;
+    // 3. login+password -> hide cookies (blank login window) and auto-type.
+    // In every case the real RobloxCookies.dat is hidden first, so the
+    // client can never silently fall back to the saved login.
     private void LaunchWithAccount(Account account)
     {
         string player = ResolvePlayerPath();
@@ -1091,18 +1094,38 @@ internal sealed class ControllerForm : Form
         string held = cookie + ".mrhold";
         string snapshot = account.DatFile;
         bool usedSnapshot = !string.IsNullOrEmpty(snapshot) && File.Exists(snapshot);
+        // Raw cookie, or password fallback: either way the saved login file
+        // must be out of sight for this launch.
+        bool hideOriginal = usedSnapshot
+            || !string.IsNullOrEmpty(account.Cookie)
+            || (!string.IsNullOrEmpty(account.Password)
+                && Store.GetBool(Store.LoadSettings(), "autoType", true));
         bool heldOriginal = false;
         bool reported = false;
 
         try
         {
+            // Hide the saved login so the new client cannot pick it up.
+            try
+            {
+                if (File.Exists(held)) File.Delete(held);
+                if (hideOriginal && File.Exists(cookie))
+                {
+                    File.Move(cookie, held);
+                    heldOriginal = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Could not hide the saved login (" + ex.Message
+                    + "); the window may open with the saved account.");
+            }
+
             if (usedSnapshot)
             {
-                // Hide the real cookies, put this account's snapshot in place.
+                // Put this account's snapshot in place.
                 try
                 {
-                    if (File.Exists(held)) File.Delete(held);
-                    if (File.Exists(cookie)) { File.Move(cookie, held); heldOriginal = true; }
                     File.Copy(snapshot, cookie, true);
                 }
                 catch (Exception ex)
@@ -1110,6 +1133,20 @@ internal sealed class ControllerForm : Form
                     AppendLog("Cookie swap failed (" + ex.Message
                         + "); opening a blank login window instead.");
                     usedSnapshot = false;
+                }
+            }
+            else if (!string.IsNullOrEmpty(account.Cookie))
+            {
+                // Build a minimal RobloxCookies.dat from the raw cookie.
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(cookie));
+                    File.WriteAllText(cookie, BuildCookieDat(account.Cookie));
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("Could not write the account cookie ("
+                        + ex.Message + "); opening a blank login window instead.");
                 }
             }
 
@@ -1157,34 +1194,29 @@ internal sealed class ControllerForm : Form
                 });
             }
 
-            if (usedSnapshot)
+            if (hideOriginal)
             {
                 // Margin past the auth read, then restore the default cookie.
                 // Roblox re-reads the cookie file a few seconds after its
                 // window appears; restoring too early lets the new client
-                // pick up the saved login instead of the account snapshot.
+                // pick up the saved login instead of the account cookie.
                 Thread.Sleep(8000);
             }
         }
         finally
         {
-            if (usedSnapshot)
+            if (heldOriginal)
             {
                 try
                 {
                     if (File.Exists(cookie)) File.Delete(cookie);
-                    if (heldOriginal && File.Exists(held))
-                        File.Move(held, cookie);
+                    File.Move(held, cookie);
                 }
                 catch (Exception ex)
                 {
                     AppendLog("Warning: could not restore your saved login file ("
                         + ex.Message + "). It is safe at " + held);
                 }
-            }
-            if (!reported)
-            {
-                // Window never showed; nothing to name.
             }
         }
     }
@@ -1269,6 +1301,15 @@ internal sealed class ControllerForm : Form
                 }
             }
         }
+    }
+
+    // Roblox's cookie store is a JSON blob keyed by cookie name. A raw
+    // .ROBLOSECURITY value converts into a valid RobloxCookies.dat.
+    private static string BuildCookieDat(string roblosecurity)
+    {
+        return "{\"cookies\":[{\"name\":\".ROBLOSECURITY\",\"value\":\""
+            + roblosecurity.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            + "\"}]}";
     }
 
     private void StartPlayer(string player, string playerDir)
