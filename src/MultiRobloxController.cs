@@ -2412,6 +2412,10 @@ internal sealed class AccountsForm : Form
                 b.Font = new Font("Segoe UI Semibold", 9f);
                 b.Cursor = Cursors.Hand;
                 b.Height = 32;
+                // Default Button width is 100px, which clips "Launch selected
+                // → server…" down to "Launch". Size each button to its text.
+                b.Width = TextRenderer.MeasureText(
+                    b.Text, b.Font).Width + 24;
                 b.Location = new Point(x, y);
                 x += b.Width + 8;
                 buttons.Controls.Add(b);
