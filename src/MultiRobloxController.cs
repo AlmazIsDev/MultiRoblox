@@ -495,13 +495,18 @@ internal sealed class ControllerForm : Form
             AppendLog("Client " + pid + " is no longer running.");
             return;
         }
+        SendPrivateJoin(pid, link);
+    }
 
-        // Two link shapes exist:
-        // 1. …/games/<placeId>/…?privateServerLinkCode=<code>  (direct)
-        // 2. https://www.roblox.com/share?code=<shareCode>&type=Server
-        //    — handed to the client as its own deep link
-        //    roblox://navigation/share_links?code=…; the client resolves
-        //    it the same way the official ro.blox.com redirect does.
+    // Translate a private-server link into the client's own deep-link
+    // protocol and start the player exe with it. Two link shapes exist:
+    // 1. …/games/<placeId>/…?privateServerLinkCode=<code>  (direct)
+    // 2. https://www.roblox.com/share?code=<shareCode>&type=Server
+    //    — handed to the client as roblox://navigation/share_links?code=…;
+    //    the client resolves it the same way the official ro.blox.com
+    //    redirect does.
+    private void SendPrivateJoin(int pid, string link)
+    {
         Match direct = Regex.Match(link,
             @"games/(\d+)[^?]*\?(?:[^#]*&)?privateServerLinkCode=([A-Za-z0-9]+)",
             RegexOptions.IgnoreCase);
@@ -673,9 +678,23 @@ internal sealed class ControllerForm : Form
     {
         using (AccountsForm dlg = new AccountsForm())
         {
+            dlg.LaunchSelectedAccounts = delegate (
+                List<Account> picked, string privateLink)
+            {
+                return LaunchAccountsSafe(picked, privateLink);
+            };
             dlg.ShowDialog(this);
         }
         RefreshAccountPicker();
+    }
+
+    // UI-thread wrapper: validates and hands off to the batch launcher.
+    private bool LaunchAccountsSafe(List<Account> picked, string privateLink)
+    {
+        if (picked == null || picked.Count == 0)
+            return false;
+        LaunchAccounts(picked, privateLink);
+        return true;
     }
 
     private void RefreshAccountPicker()
@@ -951,9 +970,14 @@ internal sealed class ControllerForm : Form
             try
             {
                 if (account != null)
-                    LaunchWithAccount(account);
+                {
+                    int ignoredPid;
+                    LaunchWithAccount(account, null, out ignoredPid);
+                }
                 else
+                {
                     LaunchOneInstance(freshLogin);
+                }
             }
             finally
             {
@@ -981,6 +1005,17 @@ internal sealed class ControllerForm : Form
             AppendLog("Launch All: no accounts. Open Accounts and add some.");
             return;
         }
+        LaunchAccounts(accounts, null);
+    }
+
+    // Launch a batch of accounts (Launch All, or a user-picked selection
+    // from the Accounts dialog). privateLink is optional: when set, every
+    // client is sent into that private server right after its window
+    // appears.
+    internal void LaunchAccounts(List<Account> accounts, string privateLink)
+    {
+        if (_batchRunning || accounts.Count == 0)
+            return;
         EnsureGuard(CountPlayers() == 0);
         if (!_guardActive)
         {
@@ -997,7 +1032,8 @@ internal sealed class ControllerForm : Form
             {
                 foreach (Account a in accounts)
                 {
-                    LaunchWithAccount(a);
+                    int newPid;
+                    LaunchWithAccount(a, privateLink, out newPid);
                     Thread.Sleep(Math.Max(1, delay) * 1000);
                 }
             }
@@ -1037,8 +1073,10 @@ internal sealed class ControllerForm : Form
     // 3. login+password -> hide cookies (blank login window) and auto-type.
     // In every case the real RobloxCookies.dat is hidden first, so the
     // client can never silently fall back to the saved login.
-    private void LaunchWithAccount(Account account)
+    private void LaunchWithAccount(Account account, string privateLink,
+        out int launchedPid)
     {
+        launchedPid = 0;
         string player = ResolvePlayerPath();
         if (player == null)
         {
@@ -1136,6 +1174,7 @@ internal sealed class ControllerForm : Form
             if (WaitForNewWindow(existing, 60, out newPid))
             {
                 _nickByPid[newPid] = account.DisplayName();
+                launchedPid = newPid;
                 reported = true;
                 BeginInvoke((MethodInvoker)delegate
                 {
@@ -1148,6 +1187,14 @@ internal sealed class ControllerForm : Form
                 {
                     Thread.Sleep(2000);
                     AutoTypeLogin(account.Login, account.Password);
+                }
+
+                // Batch join: send this fresh client into the shared
+                // private server right after its window is up.
+                if (!string.IsNullOrEmpty(privateLink))
+                {
+                    Thread.Sleep(2000);
+                    SendPrivateJoin(newPid, privateLink);
                 }
             }
             else
@@ -2287,7 +2334,13 @@ internal sealed class AccountsForm : Form
     private readonly Button _deleteButton = new Button();
     private readonly Button _bulkButton = new Button();
     private readonly Button _captureButton = new Button();
+    private readonly Button _launchSelButton = new Button();
+    private readonly Button _launchSelServerButton = new Button();
     private readonly Button _closeButton = new Button();
+
+    // Set by ControllerForm; returns false when the launch was refused
+    // (lock not held etc.).
+    internal Func<List<Account>, string, bool> LaunchSelectedAccounts;
 
     public AccountsForm()
     {
@@ -2309,6 +2362,7 @@ internal sealed class AccountsForm : Form
         _list.ForeColor = Color.FromArgb(236, 239, 246);
         _list.Font = new Font("Segoe UI", 9.5f);
         _list.Dock = DockStyle.Fill;
+        _list.CheckBoxes = true;
         _list.Columns.Add("Nickname", 140);
         _list.Columns.Add("Login", 130);
         _list.Columns.Add("Password", 90);
@@ -2330,14 +2384,18 @@ internal sealed class AccountsForm : Form
         buttons.BackColor = Color.FromArgb(14, 16, 22);
         buttons.Padding = new Padding(12, 10, 12, 10);
 
+        _launchSelButton.Text = "Launch selected";
+        _launchSelServerButton.Text = "Launch selected → server…";
         _addButton.Text = "Add";
         _editButton.Text = "Edit";
         _deleteButton.Text = "Delete";
         _bulkButton.Text = "Paste many…";
         _captureButton.Text = "Capture current login";
         _closeButton.Text = "Close";
-        Button[] all = { _addButton, _editButton, _deleteButton, _bulkButton,
-            _captureButton, _closeButton };
+        _launchSelServerButton.ForeColor = AccentColorStatic;
+        Button[] all = { _launchSelButton, _launchSelServerButton, _addButton,
+            _editButton, _deleteButton, _bulkButton, _captureButton,
+            _closeButton };
         int x = 12;
         foreach (Button b in all)
         {
@@ -2359,11 +2417,60 @@ internal sealed class AccountsForm : Form
         _deleteButton.Click += OnDelete;
         _bulkButton.Click += OnBulk;
         _captureButton.Click += OnCapture;
+        _launchSelButton.Click += OnLaunchSelected;
+        _launchSelServerButton.Click += OnLaunchSelectedToServer;
 
         Controls.Add(_list);
         Controls.Add(buttons);
 
         Reload();
+    }
+
+    private static readonly Color AccentColorStatic = Color.FromArgb(110, 188, 255);
+
+    private List<Account> CheckedAccounts()
+    {
+        var picked = new List<Account>();
+        foreach (ListViewItem it in _list.Items)
+        {
+            if (it.Checked)
+                picked.Add(it.Tag as Account);
+        }
+        return picked;
+    }
+
+    private void OnLaunchSelected(object sender, EventArgs e)
+    {
+        List<Account> picked = CheckedAccounts();
+        if (picked.Count == 0)
+        {
+            MessageBox.Show(this, "Tick the accounts to launch first.",
+                "Accounts", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (LaunchSelectedAccounts == null || !LaunchSelectedAccounts(picked, null))
+            return;
+        Close();
+    }
+
+    private void OnLaunchSelectedToServer(object sender, EventArgs e)
+    {
+        List<Account> picked = CheckedAccounts();
+        if (picked.Count == 0)
+        {
+            MessageBox.Show(this, "Tick the accounts to launch first.",
+                "Accounts", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        string link = InputBox.Show(this, "Launch selected to private server",
+            "Private server link for ALL selected clients "
+            + "(share?code=… or games/…?privateServerLinkCode=…):", "");
+        if (string.IsNullOrWhiteSpace(link))
+            return;
+        if (LaunchSelectedAccounts == null
+            || !LaunchSelectedAccounts(picked, link.Trim()))
+            return;
+        Close();
     }
 
     private void Reload()
