@@ -2445,10 +2445,29 @@ internal sealed class AccountEditForm : Form
     private void OnSave(object sender, EventArgs e)
     {
         List<Account> accounts = Store.LoadAccounts();
-        Account target;
+        // _original belongs to the Accounts list view, not to the fresh copy
+        // LoadAccounts() just made — find the matching stored account by
+        // identity and edit that one, otherwise the edit is silently lost.
+        Account target = null;
         if (_original != null)
         {
-            target = _original;
+            foreach (Account a in accounts)
+            {
+                if (a.Nickname == _original.Nickname && a.Login == _original.Login
+                    && a.Password == _original.Password && a.Cookie == _original.Cookie
+                    && a.DatFile == _original.DatFile
+                    && a.PrivateLink == _original.PrivateLink)
+                {
+                    target = a;
+                    break;
+                }
+            }
+            if (target == null)
+            {
+                // Account was removed/changed elsewhere; append as a new one.
+                target = new Account();
+                accounts.Add(target);
+            }
         }
         else
         {
@@ -2494,7 +2513,9 @@ internal sealed class BulkAddForm : Form
 
         Label hint = new Label();
         hint.Text = "One per line:\r\n  login:password\r\n  login:password:cookie\r\n"
-            + "A bare .ROBLOSECURITY cookie on its own line also works.";
+            + "A bare .ROBLOSECURITY cookie on its own line also works.\r\n"
+            + "Passwords may contain colons — the login is taken before the "
+            + "first colon, the cookie after \"_|WARNING:\".";
         hint.ForeColor = Color.FromArgb(138, 146, 164);
         hint.AutoSize = true;
         hint.Location = new Point(16, 12);
@@ -2543,8 +2564,10 @@ internal sealed class BulkAddForm : Form
 
     private static bool LooksLikeCookie(string s)
     {
-        return s.Length > 60 && (s.IndexOf("_|WARNING:", StringComparison.Ordinal) >= 0
-            || s.IndexOf("WARNING: DO NOT SHARE", StringComparison.OrdinalIgnoreCase) >= 0);
+        // Cookies start with the warning banner; checking the prefix (not
+        // just "contains") keeps login:password:cookie lines out of here.
+        return s.StartsWith("_|WARNING:", StringComparison.Ordinal)
+            || s.StartsWith("WARNING:", StringComparison.OrdinalIgnoreCase);
     }
 
     private void OnImport(object sender, EventArgs e)
@@ -2563,21 +2586,30 @@ internal sealed class BulkAddForm : Form
             }
             else
             {
-                string[] parts = line.Split(':');
-                if (parts.Length >= 3)
+                // login:password[:cookie]. Passwords may contain colons and
+                // cookies always contain "_|WARNING:" with colons of their
+                // own, so split on the FIRST colon for the login, then find
+                // the cookie by its WARNING marker; everything between is
+                // the password.
+                int firstColon = line.IndexOf(':');
+                if (firstColon < 0)
                 {
-                    a.Login = parts[0].Trim();
-                    a.Password = parts[1].Trim();
-                    a.Cookie = parts[2].Trim();
-                }
-                else if (parts.Length == 2)
-                {
-                    a.Login = parts[0].Trim();
-                    a.Password = parts[1].Trim();
+                    a.Login = line; // just a login
                 }
                 else
                 {
-                    a.Login = line; // just a login
+                    a.Login = line.Substring(0, firstColon).Trim();
+                    string rest = line.Substring(firstColon + 1);
+                    int warn = rest.IndexOf("_|WARNING:", StringComparison.Ordinal);
+                    if (warn >= 0)
+                    {
+                        a.Password = rest.Substring(0, warn).TrimEnd(':');
+                        a.Cookie = rest.Substring(warn).Trim();
+                    }
+                    else
+                    {
+                        a.Password = rest.Trim();
+                    }
                 }
             }
 
