@@ -23,7 +23,8 @@ internal sealed class ControllerForm : Form
     private bool _guardActive;
     private int _launchCount;
 
-    // pid -> nickname shown for that client
+    // pid -> nickname shown for that client. Written by launch workers and
+    // the nick-lookup thread, read by the UI timer — guard with _nickLock.
     private readonly Dictionary<int, string> _nickByPid =
         new Dictionary<int, string>();
     // pid -> expanded (details visible) in the client list
@@ -457,7 +458,7 @@ internal sealed class ControllerForm : Form
         // owns this client, if we know it.
         string nick = _clientList.SelectedItems[0].SubItems[1].Text;
         string clientNick;
-        _nickByPid.TryGetValue(pid, out clientNick);
+        lock (_nickLock) { _nickByPid.TryGetValue(pid, out clientNick); }
         string suggest = "";
         foreach (Account a in Store.LoadAccounts())
         {
@@ -1173,7 +1174,7 @@ internal sealed class ControllerForm : Form
             int newPid;
             if (WaitForNewWindow(existing, 60, out newPid))
             {
-                _nickByPid[newPid] = account.DisplayName();
+                lock (_nickLock) { _nickByPid[newPid] = account.DisplayName(); }
                 launchedPid = newPid;
                 reported = true;
                 BeginInvoke((MethodInvoker)delegate
@@ -1283,9 +1284,12 @@ internal sealed class ControllerForm : Form
                 int newPid;
                 if (WaitForNewWindow(existing, 60, out newPid))
                 {
-                    _nickByPid[newPid] = freshLogin
-                        ? "New login #" + newPid
-                        : "Saved login";
+                    lock (_nickLock)
+                    {
+                        _nickByPid[newPid] = freshLogin
+                            ? "New login #" + newPid
+                            : "Saved login";
+                    }
                     AppendLog("Login screen ready. Sign into another account.");
                     BeginInvoke((MethodInvoker)delegate { RefreshStatus(); });
                 }
@@ -1895,10 +1899,13 @@ internal sealed class ControllerForm : Form
             snap.Expanded = _expandedPids.Contains(pid);
 
             string nick;
-            if (!_nickByPid.TryGetValue(pid, out nick) || nick == null)
+            lock (_nickLock)
             {
-                nick = "Roblox client";
-                QueueNickLookup(pid, p.StartTime);
+                if (!_nickByPid.TryGetValue(pid, out nick) || nick == null)
+                {
+                    nick = "Roblox client";
+                    QueueNickLookup(pid, p.StartTime);
+                }
             }
             snap.Nick = nick.Length > 32 ? nick.Substring(0, 32) + "…" : nick;
 
@@ -2015,7 +2022,11 @@ internal sealed class ControllerForm : Form
 
     // ----- Nick auto-detection -------------------------------------------
 
+    // Touched from the UI thread (Add, in RefreshStatus) and from worker
+    // threads (Remove, in finally) — every access must take _nickLock,
+    // unsynchronized Add/Remove corrupts the HashSet's buckets.
     private readonly HashSet<int> _nickLookupBusy = new HashSet<int>();
+    private readonly object _nickLock = new object();
 
     // Nicknames are known for clients we launched. For clients the user
     // opened themselves, resolve the Roblox username from the client's own
@@ -2024,9 +2035,12 @@ internal sealed class ControllerForm : Form
     // thread so the UI never waits on disk or network.
     private void QueueNickLookup(int pid, DateTime started)
     {
-        if (_nickLookupBusy.Contains(pid))
-            return;
-        _nickLookupBusy.Add(pid);
+        lock (_nickLock)
+        {
+            if (_nickLookupBusy.Contains(pid))
+                return;
+            _nickLookupBusy.Add(pid);
+        }
 
         Thread worker = new Thread(delegate ()
         {
@@ -2038,7 +2052,7 @@ internal sealed class ControllerForm : Form
                 string name = RobloxApi.FetchUsernameById(userId);
                 if (string.IsNullOrEmpty(name))
                     return;
-                _nickByPid[pid] = name;
+                lock (_nickLock) { _nickByPid[pid] = name; }
                 BeginInvoke((MethodInvoker)delegate { RefreshStatus(); });
             }
             catch
@@ -2046,7 +2060,10 @@ internal sealed class ControllerForm : Form
             }
             finally
             {
-                _nickLookupBusy.Remove(pid);
+                lock (_nickLock)
+                {
+                    _nickLookupBusy.Remove(pid);
+                }
             }
         });
         worker.IsBackground = true;
