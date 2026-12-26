@@ -525,10 +525,11 @@ internal sealed class ControllerForm : Form
         {
             try
             {
-                if (placeId == null)
+                string accessCode = null;
+                if (placeId == null && code != null)
                 {
                     AppendLog("Resolving private server code…");
-                    placeId = ResolvePrivateCode(code);
+                    placeId = ResolvePrivateCode(code, out accessCode);
                     if (placeId == null)
                     {
                         AppendLog("Could not resolve the share code (link expired "
@@ -537,17 +538,20 @@ internal sealed class ControllerForm : Form
                     }
                 }
                 // Re-launching the same exe routes the join into the existing
-                // client through Roblox's own protocol handling.
+                // client through Roblox's own protocol handling. Private
+                // servers additionally need the per-viewer accessCode.
                 string player = ResolvePlayerPath();
                 if (player == null)
                 {
                     AppendLog("Cannot join: Roblox player not found.");
                     return;
                 }
+                string args = "roblox://experiences/start?placeId=" + placeId;
+                if (!string.IsNullOrEmpty(accessCode))
+                    args += "&accessCode=" + accessCode + "&linkType=127";
                 ProcessStartInfo info = new ProcessStartInfo();
                 info.FileName = player;
-                info.Arguments = string.Format(
-                    "roblox://experiences/start?placeId={0}&launchData=", placeId);
+                info.Arguments = args;
                 info.UseShellExecute = false;
                 Process.Start(info);
                 AppendLog("Sent private server join to client " + pid + ".");
@@ -561,23 +565,104 @@ internal sealed class ControllerForm : Form
         worker.Start();
     }
 
-    // share?code=… -> placeId via the public API.
-    private static string ResolvePrivateCode(string code)
+    // share?code=… -> placeId (+ private-server accessCode when possible).
+    // The share code resolves through www.roblox.com/share-links — the page
+    // embeds "games/<placeId>". Joining a private server also needs a
+    // per-viewer accessCode, minted with the locally logged-in account's
+    // cookie; without it the join falls back to the public experience.
+    private static string ResolvePrivateCode(string code, out string accessCode)
     {
+        accessCode = null;
         try
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            string page;
             using (WebClient web = new WebClient())
             {
-                web.Headers.Add("User-Agent", "MultiRoblox");
-                string json = web.DownloadString(
-                    "https://apis.roblox.com/share/v1/links/" + code);
-                Match m = Regex.Match(json, "\"placeId\"\\s*:\\s*(\\d+)");
-                if (m.Success)
-                    return m.Groups[1].Value;
-                m = Regex.Match(json, "\"targetId\"\\s*:\\s*(\\d+)");
-                return m.Success ? m.Groups[1].Value : null;
+                web.Headers.Add("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MultiRoblox");
+                page = web.DownloadString(
+                    "https://www.roblox.com/share-links?code=" + code
+                    + "&type=Server");
             }
+
+            Match place = Regex.Match(page, @"games/(\d+)");
+            if (!place.Success)
+                return null;
+            string placeId = place.Groups[1].Value;
+
+            // Mint an access code for the account currently logged into
+            // Roblox on this PC so the client lands in the private server,
+            // not the public lobby.
+            string roblSecurity = ReadCurrentRoblosecurity();
+            if (!string.IsNullOrEmpty(roblSecurity))
+            {
+                try
+                {
+                    string csrf = null;
+                    using (WebClient web = new WebClient())
+                    {
+                        web.Headers.Add("User-Agent", "MultiRoblox");
+                        web.Headers.Add("Cookie", ".ROBLOSECURITY=" + roblSecurity);
+                        try
+                        {
+                            web.UploadString(
+                                "https://apis.roblox.com/private-servers/v1/"
+                                + placeId + "/accesscode", "POST", "{}");
+                        }
+                        catch (WebException wex)
+                        {
+                            HttpWebResponse resp = wex.Response as HttpWebResponse;
+                            if (resp != null)
+                                csrf = resp.Headers["X-CSRF-TOKEN"];
+                        }
+                    }
+                    if (csrf != null)
+                    {
+                        string body;
+                        using (WebClient web = new WebClient())
+                        {
+                            web.Headers.Add("User-Agent", "MultiRoblox");
+                            web.Headers.Add("Cookie",
+                                ".ROBLOSECURITY=" + roblSecurity);
+                            web.Headers.Add("X-CSRF-TOKEN", csrf);
+                            body = web.UploadString(
+                                "https://apis.roblox.com/private-servers/v1/"
+                                + placeId + "/accesscode", "POST", "{}");
+                        }
+                        Match ac = Regex.Match(body, "\"code\"\\s*:\\s*\"([^\"]+)\"");
+                        if (ac.Success)
+                            accessCode = ac.Groups[1].Value;
+                    }
+                }
+                catch
+                {
+                    // No accessCode -> fall back to a plain place join.
+                }
+            }
+            return placeId;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // .ROBLOSECURITY of the account currently logged into the Roblox client
+    // on this PC, read straight from RobloxCookies.dat.
+    private static string ReadCurrentRoblosecurity()
+    {
+        try
+        {
+            string path = CookiePath();
+            if (!File.Exists(path))
+                return null;
+            string text = File.ReadAllText(path);
+            Match m = Regex.Match(text,
+                "\"\\.ROBLOSECURITY\"\\s*,\\s*\"value\"\\s*:\\s*\"([^\"]+)\"");
+            if (!m.Success)
+                m = Regex.Match(text, "\"value\"\\s*:\\s*\"(_|WARNING:[^\"]+)\"");
+            return m.Success ? m.Groups[1].Value : null;
         }
         catch
         {
@@ -1885,7 +1970,10 @@ internal sealed class ControllerForm : Form
 
             string nick;
             if (!_nickByPid.TryGetValue(pid, out nick) || nick == null)
+            {
                 nick = "Roblox client";
+                QueueNickLookup(pid, p.StartTime);
+            }
             snap.Nick = nick.Length > 32 ? nick.Substring(0, 32) + "…" : nick;
 
             string path = SafePath(p);
@@ -1997,6 +2085,84 @@ internal sealed class ControllerForm : Form
             }
         }
         _clientList.EndUpdate();
+    }
+
+    // ----- Nick auto-detection -------------------------------------------
+
+    private readonly HashSet<int> _nickLookupBusy = new HashSet<int>();
+
+    // Nicknames are known for clients we launched. For clients the user
+    // opened themselves, resolve the Roblox username from the client's own
+    // log file: it contains "userid:…" once the player authenticates, and
+    // the public users API turns that into a username. Runs on a worker
+    // thread so the UI never waits on disk or network.
+    private void QueueNickLookup(int pid, DateTime started)
+    {
+        if (_nickLookupBusy.Contains(pid))
+            return;
+        _nickLookupBusy.Add(pid);
+
+        Thread worker = new Thread(delegate ()
+        {
+            try
+            {
+                string userId = FindUserIdInLogs(started);
+                if (userId == null)
+                    return; // not authenticated yet; retried on a later tick
+                string name = RobloxApi.FetchUsernameById(userId);
+                if (string.IsNullOrEmpty(name))
+                    return;
+                _nickByPid[pid] = name;
+                BeginInvoke((MethodInvoker)delegate { RefreshStatus(); });
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _nickLookupBusy.Remove(pid);
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
+    // Newest player log written at/after the client's start time that
+    // carries a userid. Roblox writes %LOCALAPPDATA%\Roblox\logs\…Player_….log
+    private static string FindUserIdInLogs(DateTime started)
+    {
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData),
+                "Roblox\\logs");
+            if (!Directory.Exists(dir))
+                return null;
+
+            FileInfo[] logs = new DirectoryInfo(dir).GetFiles("*Player*.log");
+            DateTime newest = DateTime.MinValue;
+            string userId = null;
+            foreach (FileInfo log in logs)
+            {
+                if (log.LastWriteTimeUtc < started.ToUniversalTime().AddSeconds(-30))
+                    continue; // log predates this client
+                string text;
+                try { text = File.ReadAllText(log.FullName); }
+                catch { continue; }
+                Match m = Regex.Match(text, @"userid:(\d+)");
+                if (m.Success && log.LastWriteTimeUtc > newest)
+                {
+                    newest = log.LastWriteTimeUtc;
+                    userId = m.Groups[1].Value;
+                }
+            }
+            return userId;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string SafePath(Process process)
@@ -2908,6 +3074,27 @@ internal sealed class InputBox : Form
 
 internal static class RobloxApi
 {
+    // Username for a numeric user id via the public users API (no auth).
+    public static string FetchUsernameById(string userId)
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (WebClient web = new WebClient())
+            {
+                web.Headers.Add("User-Agent", "MultiRoblox");
+                string json = web.DownloadString(
+                    "https://users.roblox.com/v1/users/" + userId);
+                Match m = Regex.Match(json, "\"name\"\\s*:\\s*\"([^\"]+)\"");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     // Resolves the Roblox username behind a .ROBLOSECURITY cookie.
     // Returns null when the cookie is invalid or the request fails.
     public static string FetchUsername(string cookie)
