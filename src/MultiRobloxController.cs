@@ -2380,7 +2380,7 @@ internal sealed class AccountsForm : Form
 
         Panel buttons = new Panel();
         buttons.Dock = DockStyle.Bottom;
-        buttons.Height = 52;
+        buttons.Height = 92; // two rows of buttons
         buttons.BackColor = Color.FromArgb(14, 16, 22);
         buttons.Padding = new Padding(12, 10, 12, 10);
 
@@ -2393,23 +2393,29 @@ internal sealed class AccountsForm : Form
         _captureButton.Text = "Capture current login";
         _closeButton.Text = "Close";
         _launchSelServerButton.ForeColor = AccentColorStatic;
-        Button[] all = { _launchSelButton, _launchSelServerButton, _addButton,
-            _editButton, _deleteButton, _bulkButton, _captureButton,
-            _closeButton };
-        int x = 12;
-        foreach (Button b in all)
+        // Row 1: launch actions; row 2: account management.
+        Button[] row1 = { _launchSelButton, _launchSelServerButton };
+        Button[] row2 = { _addButton, _editButton, _deleteButton, _bulkButton,
+            _captureButton, _closeButton };
+        Button[][] rows = { row1, row2 };
+        for (int r = 0; r < rows.Length; r++)
         {
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
-            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 39, 52);
-            b.BackColor = Color.FromArgb(26, 30, 40);
-            b.ForeColor = Color.FromArgb(236, 239, 246);
-            b.Font = new Font("Segoe UI Semibold", 9f);
-            b.Cursor = Cursors.Hand;
-            b.Height = 32;
-            b.Location = new Point(x, 10);
-            x += b.Width + 8;
-            buttons.Controls.Add(b);
+            int x = 12;
+            int y = 10 + r * 40;
+            foreach (Button b in rows[r])
+            {
+                b.FlatStyle = FlatStyle.Flat;
+                b.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+                b.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 39, 52);
+                b.BackColor = Color.FromArgb(26, 30, 40);
+                b.ForeColor = Color.FromArgb(236, 239, 246);
+                b.Font = new Font("Segoe UI Semibold", 9f);
+                b.Cursor = Cursors.Hand;
+                b.Height = 32;
+                b.Location = new Point(x, y);
+                x += b.Width + 8;
+                buttons.Controls.Add(b);
+            }
         }
         _closeButton.Click += delegate { Close(); };
         _addButton.Click += OnAdd;
