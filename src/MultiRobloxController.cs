@@ -496,177 +496,56 @@ internal sealed class ControllerForm : Form
             return;
         }
 
-        string code = null;
-        string placeId = null;
-
-        Match codeMatch = Regex.Match(link,
-            @"[?&]code=([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
-        if (codeMatch.Success)
-            code = codeMatch.Groups[1].Value;
-
-        Match placeMatch = Regex.Match(link, @"[?&]placeId=(\d+)",
+        // Two link shapes exist:
+        // 1. …/games/<placeId>/…?privateServerLinkCode=<code>  (direct)
+        // 2. https://www.roblox.com/share?code=<shareCode>&type=Server
+        //    — handed to the client as its own deep link
+        //    roblox://navigation/share_links?code=…; the client resolves
+        //    it the same way the official ro.blox.com redirect does.
+        Match direct = Regex.Match(link,
+            @"games/(\d+)[^?]*\?(?:[^#]*&)?privateServerLinkCode=([A-Za-z0-9]+)",
             RegexOptions.IgnoreCase);
-        if (placeMatch.Success)
-            placeId = placeMatch.Groups[1].Value;
-        else if (code == null)
-        {
-            Match idMatch = Regex.Match(link, @"games/(\d+)", RegexOptions.IgnoreCase);
-            if (idMatch.Success)
-                placeId = idMatch.Groups[1].Value;
-        }
+        Match share = Regex.Match(link, @"[?&]code=([A-Za-z0-9]+)",
+            RegexOptions.IgnoreCase);
 
-        if (code == null && placeId == null)
+        if (!direct.Success && !share.Success)
         {
-            AppendLog("That link has no code= or placeId= — can't join it.");
+            AppendLog("Unrecognized link. Use a share?code=… link or a "
+                + "games/…?privateServerLinkCode=… link.");
             return;
         }
 
-        Thread worker = new Thread(delegate ()
+        string player = ResolvePlayerPath();
+        if (player == null)
         {
-            try
-            {
-                string accessCode = null;
-                if (placeId == null && code != null)
-                {
-                    AppendLog("Resolving private server code…");
-                    placeId = ResolvePrivateCode(code, out accessCode);
-                    if (placeId == null)
-                    {
-                        AppendLog("Could not resolve the share code (link expired "
-                            + "or not a private-server link).");
-                        return;
-                    }
-                }
-                // Re-launching the same exe routes the join into the existing
-                // client through Roblox's own protocol handling. Private
-                // servers additionally need the per-viewer accessCode.
-                string player = ResolvePlayerPath();
-                if (player == null)
-                {
-                    AppendLog("Cannot join: Roblox player not found.");
-                    return;
-                }
-                string args = "roblox://experiences/start?placeId=" + placeId;
-                if (!string.IsNullOrEmpty(accessCode))
-                    args += "&accessCode=" + accessCode + "&linkType=127";
-                ProcessStartInfo info = new ProcessStartInfo();
-                info.FileName = player;
-                info.Arguments = args;
-                info.UseShellExecute = false;
-                Process.Start(info);
-                AppendLog("Sent private server join to client " + pid + ".");
-            }
-            catch (Exception ex)
-            {
-                AppendLog("Join failed: " + ex.Message);
-            }
-        });
-        worker.IsBackground = true;
-        worker.Start();
-    }
+            AppendLog("Cannot join: Roblox player not found.");
+            return;
+        }
 
-    // share?code=… -> placeId (+ private-server accessCode when possible).
-    // The share code resolves through www.roblox.com/share-links — the page
-    // embeds "games/<placeId>". Joining a private server also needs a
-    // per-viewer accessCode, minted with the locally logged-in account's
-    // cookie; without it the join falls back to the public experience.
-    private static string ResolvePrivateCode(string code, out string accessCode)
-    {
-        accessCode = null;
+        string args;
+        if (direct.Success)
+        {
+            args = "roblox://experiences/start?placeId=" + direct.Groups[1].Value
+                + "&accessCode=" + direct.Groups[2].Value + "&linkType=127";
+        }
+        else
+        {
+            args = "roblox://navigation/share_links?code=" + share.Groups[1].Value
+                + "&type=Server";
+        }
+
         try
         {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            string page;
-            using (WebClient web = new WebClient())
-            {
-                web.Headers.Add("User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MultiRoblox");
-                page = web.DownloadString(
-                    "https://www.roblox.com/share-links?code=" + code
-                    + "&type=Server");
-            }
-
-            Match place = Regex.Match(page, @"games/(\d+)");
-            if (!place.Success)
-                return null;
-            string placeId = place.Groups[1].Value;
-
-            // Mint an access code for the account currently logged into
-            // Roblox on this PC so the client lands in the private server,
-            // not the public lobby.
-            string roblSecurity = ReadCurrentRoblosecurity();
-            if (!string.IsNullOrEmpty(roblSecurity))
-            {
-                try
-                {
-                    string csrf = null;
-                    using (WebClient web = new WebClient())
-                    {
-                        web.Headers.Add("User-Agent", "MultiRoblox");
-                        web.Headers.Add("Cookie", ".ROBLOSECURITY=" + roblSecurity);
-                        try
-                        {
-                            web.UploadString(
-                                "https://apis.roblox.com/private-servers/v1/"
-                                + placeId + "/accesscode", "POST", "{}");
-                        }
-                        catch (WebException wex)
-                        {
-                            HttpWebResponse resp = wex.Response as HttpWebResponse;
-                            if (resp != null)
-                                csrf = resp.Headers["X-CSRF-TOKEN"];
-                        }
-                    }
-                    if (csrf != null)
-                    {
-                        string body;
-                        using (WebClient web = new WebClient())
-                        {
-                            web.Headers.Add("User-Agent", "MultiRoblox");
-                            web.Headers.Add("Cookie",
-                                ".ROBLOSECURITY=" + roblSecurity);
-                            web.Headers.Add("X-CSRF-TOKEN", csrf);
-                            body = web.UploadString(
-                                "https://apis.roblox.com/private-servers/v1/"
-                                + placeId + "/accesscode", "POST", "{}");
-                        }
-                        Match ac = Regex.Match(body, "\"code\"\\s*:\\s*\"([^\"]+)\"");
-                        if (ac.Success)
-                            accessCode = ac.Groups[1].Value;
-                    }
-                }
-                catch
-                {
-                    // No accessCode -> fall back to a plain place join.
-                }
-            }
-            return placeId;
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = player;
+            info.Arguments = args;
+            info.UseShellExecute = false;
+            Process.Start(info);
+            AppendLog("Sent private server join to client " + pid + ".");
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
-        }
-    }
-
-    // .ROBLOSECURITY of the account currently logged into the Roblox client
-    // on this PC, read straight from RobloxCookies.dat.
-    private static string ReadCurrentRoblosecurity()
-    {
-        try
-        {
-            string path = CookiePath();
-            if (!File.Exists(path))
-                return null;
-            string text = File.ReadAllText(path);
-            Match m = Regex.Match(text,
-                "\"\\.ROBLOSECURITY\"\\s*,\\s*\"value\"\\s*:\\s*\"([^\"]+)\"");
-            if (!m.Success)
-                m = Regex.Match(text, "\"value\"\\s*:\\s*\"(_|WARNING:[^\"]+)\"");
-            return m.Success ? m.Groups[1].Value : null;
-        }
-        catch
-        {
-            return null;
+            AppendLog("Join failed: " + ex.Message);
         }
     }
 
@@ -2127,8 +2006,10 @@ internal sealed class ControllerForm : Form
         worker.Start();
     }
 
-    // Newest player log written at/after the client's start time that
-    // carries a userid. Roblox writes %LOCALAPPDATA%\Roblox\logs\…Player_….log
+    // The player log whose file was CREATED at this client's start time.
+    // Each client writes its own …Player_<id>.log; matching by creation
+    // time (not "newest log with a userid") keeps two concurrent clients
+    // from swapping nicknames.
     private static string FindUserIdInLogs(DateTime started)
     {
         try
@@ -2140,24 +2021,37 @@ internal sealed class ControllerForm : Form
             if (!Directory.Exists(dir))
                 return null;
 
-            FileInfo[] logs = new DirectoryInfo(dir).GetFiles("*Player*.log");
-            DateTime newest = DateTime.MinValue;
-            string userId = null;
-            foreach (FileInfo log in logs)
+            DateTime startUtc = started.ToUniversalTime();
+            FileInfo best = null;
+            TimeSpan bestGap = TimeSpan.MaxValue;
+            foreach (FileInfo log in new DirectoryInfo(dir).GetFiles("*Player*.log"))
             {
-                if (log.LastWriteTimeUtc < started.ToUniversalTime().AddSeconds(-30))
-                    continue; // log predates this client
-                string text;
-                try { text = File.ReadAllText(log.FullName); }
+                if (log.Name.IndexOf("Crash", StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+                DateTime created;
+                try { created = log.CreationTimeUtc; }
                 catch { continue; }
-                Match m = Regex.Match(text, @"userid:(\d+)");
-                if (m.Success && log.LastWriteTimeUtc > newest)
+                // Log must begin at this client's launch (small slack both
+                // ways for clock/queue delays).
+                if (created < startUtc.AddSeconds(-3)
+                    || created > startUtc.AddSeconds(20))
+                    continue;
+                TimeSpan gap = created - startUtc;
+                if (gap < TimeSpan.Zero) gap = -gap;
+                if (gap < bestGap)
                 {
-                    newest = log.LastWriteTimeUtc;
-                    userId = m.Groups[1].Value;
+                    bestGap = gap;
+                    best = log;
                 }
             }
-            return userId;
+            if (best == null)
+                return null;
+
+            string text;
+            try { text = File.ReadAllText(best.FullName); }
+            catch { return null; }
+            Match m = Regex.Match(text, @"userid:(\d+)");
+            return m.Success ? m.Groups[1].Value : null;
         }
         catch
         {
