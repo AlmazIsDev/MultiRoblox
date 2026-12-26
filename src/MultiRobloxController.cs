@@ -2393,34 +2393,29 @@ internal sealed class AccountsForm : Form
         _captureButton.Text = "Capture current login";
         _closeButton.Text = "Close";
         _launchSelServerButton.ForeColor = AccentColorStatic;
-        // Row 1: launch actions; row 2: account management.
+        // Row 1: launch actions; row 2: account management. AutoSize sizes
+        // each button to its full text; LayoutButtonRows positions them
+        // once the real widths are known (on Load).
         Button[] row1 = { _launchSelButton, _launchSelServerButton };
         Button[] row2 = { _addButton, _editButton, _deleteButton, _bulkButton,
             _captureButton, _closeButton };
-        Button[][] rows = { row1, row2 };
-        for (int r = 0; r < rows.Length; r++)
+        var allButtons = new List<Button>(row1);
+        allButtons.AddRange(row2);
+        foreach (Button b in allButtons)
         {
-            int x = 12;
-            int y = 10 + r * 40;
-            foreach (Button b in rows[r])
-            {
-                b.FlatStyle = FlatStyle.Flat;
-                b.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
-                b.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 39, 52);
-                b.BackColor = Color.FromArgb(26, 30, 40);
-                b.ForeColor = Color.FromArgb(236, 239, 246);
-                b.Font = new Font("Segoe UI Semibold", 9f);
-                b.Cursor = Cursors.Hand;
-                b.Height = 32;
-                // Default Button width is 100px, which clips "Launch selected
-                // → server…" down to "Launch". Size each button to its text.
-                b.Width = TextRenderer.MeasureText(
-                    b.Text, b.Font).Width + 24;
-                b.Location = new Point(x, y);
-                x += b.Width + 8;
-                buttons.Controls.Add(b);
-            }
+            b.AutoSize = true;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Color.FromArgb(46, 52, 66);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 39, 52);
+            b.BackColor = Color.FromArgb(26, 30, 40);
+            b.ForeColor = Color.FromArgb(236, 239, 246);
+            b.Font = new Font("Segoe UI Semibold", 9f);
+            b.Cursor = Cursors.Hand;
+            buttons.Controls.Add(b);
         }
+        LayoutButtonRows();
+        Load += delegate { LayoutButtonRows(); };
+        Resize += delegate { LayoutButtonRows(); };
         _closeButton.Click += delegate { Close(); };
         _addButton.Click += OnAdd;
         _editButton.Click += OnEdit;
@@ -2437,6 +2432,28 @@ internal sealed class AccountsForm : Form
     }
 
     private static readonly Color AccentColorStatic = Color.FromArgb(110, 188, 255);
+
+    // Lay the two button rows left-to-right using each button's AutoSize
+    // width, right-aligning the row when it fits (12px margins).
+    private void LayoutButtonRows()
+    {
+        Button[] row1 = { _launchSelButton, _launchSelServerButton };
+        Button[] row2 = { _addButton, _editButton, _deleteButton, _bulkButton,
+            _captureButton, _closeButton };
+        int y1 = 10, y2 = 50;
+        int x = 12;
+        foreach (Button b in row1)
+        {
+            b.Location = new Point(x, y1);
+            x += b.Width + 8;
+        }
+        x = 12;
+        foreach (Button b in row2)
+        {
+            b.Location = new Point(x, y2);
+            x += b.Width + 8;
+        }
+    }
 
     private List<Account> CheckedAccounts()
     {
