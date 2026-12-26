@@ -40,6 +40,7 @@ internal sealed class ControllerForm : Form
     private readonly Button _launchButton = new Button();
     private readonly Button _launchAllButton = new Button();
     private readonly Button _stopButton = new Button();
+    private readonly Button _closeOneButton = new Button();
     private readonly Button _accountsButton = new Button();
     private readonly Button _settingsButton = new Button();
     private readonly CheckBox _topMost = new CheckBox();
@@ -134,7 +135,15 @@ internal sealed class ControllerForm : Form
         _playerLink.BackColor = BackColorDark;
         _playerLink.LinkClicked += OnPlayerLinkClick;
         Controls.Add(_playerLink);
-        _playerLink.BringToFront();
+        // Dock order follows reverse z-order: the top bar must sit at the
+        // BACK of the z-order (index 0) so Dock=Top claims space before the
+        // Fill panel; otherwise the list fills the whole window and the
+        // header is invisible.
+        _topBar.SendToBack();
+        _clientList.Parent.SendToBack();
+        _playerLink.SendToBack();
+        _log.SendToBack();
+        _topBar.BringToFront();
 
         _rowMenu.MenuItems.Add("Close this client", OnCloseRow);
         _rowMenu.MenuItems.Add("Join private server…", OnJoinPrivateRow);
@@ -268,6 +277,19 @@ internal sealed class ControllerForm : Form
         _stopButton.Click += OnStopClick;
         _topBar.Controls.Add(_stopButton);
 
+        _closeOneButton.Text = "Close";
+        _closeOneButton.Size = new Size(80, 34);
+        _closeOneButton.FlatStyle = FlatStyle.Flat;
+        _closeOneButton.FlatAppearance.BorderSize = 1;
+        _closeOneButton.FlatAppearance.BorderColor = BorderColor;
+        _closeOneButton.FlatAppearance.MouseOverBackColor = PanelElevated;
+        _closeOneButton.BackColor = PanelColor;
+        _closeOneButton.ForeColor = TextColor;
+        _closeOneButton.Font = new Font("Segoe UI Semibold", 9.5f);
+        _closeOneButton.Cursor = Cursors.Hand;
+        _closeOneButton.Click += OnCloseOneClick;
+        _topBar.Controls.Add(_closeOneButton);
+
         _topMost.Text = "  Keep on top";
         _topMost.AutoSize = true;
         _topMost.ForeColor = MutedColor;
@@ -292,6 +314,7 @@ internal sealed class ControllerForm : Form
             _settingsButton.Left - _accountsButton.Width - 8, 16);
 
         int x = right;
+        x -= _closeOneButton.Width; _closeOneButton.Location = new Point(x, row3y); x -= 8;
         x -= _stopButton.Width; _stopButton.Location = new Point(x, row3y); x -= 8;
         x -= _launchAllButton.Width; _launchAllButton.Location = new Point(x, row3y); x -= 8;
         x -= _launchButton.Width; _launchButton.Location = new Point(x, row3y - 2);
@@ -1137,7 +1160,10 @@ internal sealed class ControllerForm : Form
             if (usedSnapshot)
             {
                 // Margin past the auth read, then restore the default cookie.
-                Thread.Sleep(3000);
+                // Roblox re-reads the cookie file a few seconds after its
+                // window appears; restoring too early lets the new client
+                // pick up the saved login instead of the account snapshot.
+                Thread.Sleep(8000);
             }
         }
         finally
@@ -1637,6 +1663,19 @@ internal sealed class ControllerForm : Form
 
     // ----- Stop / close ---------------------------------------------------
 
+    private void OnCloseOneClick(object sender, EventArgs e)
+    {
+        if (_clientList.SelectedItems.Count == 0)
+        {
+            AppendLog("Select a client in the list first.");
+            return;
+        }
+        int pid;
+        if (!int.TryParse(_clientList.SelectedItems[0].SubItems[2].Text, out pid))
+            return;
+        CloseClient(pid);
+    }
+
     private void OnStopClick(object sender, EventArgs e)
     {
         int killed = StopAllPlayers();
@@ -1760,39 +1799,98 @@ internal sealed class ControllerForm : Form
 
     // Rebuild the client list from live processes only. Exited processes are
     // dropped and their handles disposed, so rows always match reality.
+    private sealed class ClientSnapshot
+    {
+        public int Pid;
+        public string Nick = "Roblox client";
+        public string Kind = "Roblox";
+        public string Uptime = "-";
+        public string Path = "-";
+        public string WindowTitle = "-";
+        public string Started = "-";
+        public bool Expanded;
+    }
+
+    // Build everything the list needs up front, then touch the UI. A client
+    // that dies mid-scan is simply skipped — no dead Process objects reach
+    // the drawing code.
     private void RefreshStatus()
     {
-        var live = new List<Process>();
+        var clients = new List<ClientSnapshot>();
         foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
         {
-            bool exited = false;
+            int pid = 0;
+            bool exited = true;
             try
             {
                 exited = p.HasExited;
+                if (!exited)
+                    pid = p.Id;
+            }
+            catch
+            {
+                exited = true;
+            }
+            if (exited || pid == 0)
+            {
+                _expandedPids.Remove(pid);
+                try { p.Dispose(); } catch { }
+                continue;
+            }
+
+            var snap = new ClientSnapshot();
+            snap.Pid = pid;
+            snap.Expanded = _expandedPids.Contains(pid);
+
+            string nick;
+            if (!_nickByPid.TryGetValue(pid, out nick) || nick == null)
+                nick = "Roblox client";
+            snap.Nick = nick.Length > 32 ? nick.Substring(0, 32) + "…" : nick;
+
+            string path = SafePath(p);
+            snap.Path = ShortPath(path ?? "-");
+            snap.Kind = path != null
+                && path.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0
+                ? "Store"
+                : (path == null ? "Roblox" : "Classic");
+
+            try
+            {
+                DateTime started = p.StartTime;
+                TimeSpan up = DateTime.Now - started;
+                snap.Uptime = up.Hours > 0
+                    ? string.Format("{0}h {1}m", up.Hours, up.Minutes)
+                    : string.Format("{0}m {1}s", up.Minutes, up.Seconds);
+                snap.Started = started.ToString("dd MMM HH:mm:ss");
             }
             catch
             {
             }
-            if (exited)
+
+            try
             {
-                try { p.Dispose(); } catch { }
-                _expandedPids.Remove(p.Id);
+                string title = p.MainWindowTitle;
+                if (!string.IsNullOrEmpty(title))
+                    snap.WindowTitle = title.Length > 60
+                        ? title.Substring(0, 60) + "…" : title;
             }
-            else
+            catch
             {
-                live.Add(p);
             }
+
+            clients.Add(snap);
+            try { p.Dispose(); } catch { }
         }
-        live.Sort(delegate (Process a, Process b)
+        clients.Sort(delegate (ClientSnapshot a, ClientSnapshot b)
         {
-            return a.Id.CompareTo(b.Id);
+            return a.Pid.CompareTo(b.Pid);
         });
 
-        _countLabel.Text = live.Count == 1
+        _countLabel.Text = clients.Count == 1
             ? "1 client"
-            : live.Count + " clients";
-        _countLabel.ForeColor = live.Count > 0 ? AccentColor2 : MutedColor;
-        _countLabel.BackColor = live.Count > 0
+            : clients.Count + " clients";
+        _countLabel.ForeColor = clients.Count > 0 ? AccentColor2 : MutedColor;
+        _countLabel.BackColor = clients.Count > 0
             ? Color.FromArgb(36, 56, 152, 255)
             : PanelColor;
 
@@ -1810,76 +1908,38 @@ internal sealed class ControllerForm : Form
 
         _clientList.BeginUpdate();
         _clientList.Items.Clear();
-        int index = 1;
-        foreach (Process process in live)
+        foreach (ClientSnapshot snap in clients)
         {
-            string path = SafePath(process);
-            string kind = path != null
-                && path.IndexOf("WindowsApps",
-                    StringComparison.OrdinalIgnoreCase) >= 0
-                ? "Store"
-                : (path == null ? "Roblox" : "Classic");
-
-            string uptime = "";
-            DateTime started = DateTime.MinValue;
-            try
-            {
-                started = process.StartTime;
-                TimeSpan up = DateTime.Now - started;
-                uptime = up.Hours > 0
-                    ? string.Format("{0}h {1}m", up.Hours, up.Minutes)
-                    : string.Format("{0}m {1}s", up.Minutes, up.Seconds);
-            }
-            catch
-            {
-                uptime = "-";
-            }
-
-            string nick;
-            if (!_nickByPid.TryGetValue(process.Id, out nick) || nick == null)
-                nick = "Roblox client";
-            else if (nick.Length > 32)
-                nick = nick.Substring(0, 32) + "…";
-
-            ListViewItem item = new ListViewItem(
-                _expandedPids.Contains(process.Id) ? "▾" : "▸");
-            item.SubItems.Add(nick);
-            item.SubItems.Add(process.Id.ToString());
-            item.SubItems.Add(kind);
-            item.SubItems.Add(uptime);
+            ListViewItem item = new ListViewItem(snap.Expanded ? "▾" : "▸");
+            item.SubItems.Add(snap.Nick);
+            item.SubItems.Add(snap.Pid.ToString());
+            item.SubItems.Add(snap.Kind);
+            item.SubItems.Add(snap.Uptime);
             _clientList.Items.Add(item);
 
-            if (_expandedPids.Contains(process.Id))
+            if (snap.Expanded)
             {
-                string title = "";
-                try { title = process.MainWindowTitle; } catch { }
-                if (string.IsNullOrEmpty(title)) title = "-";
-
                 ListViewItem d1 = new ListViewItem("└  path");
-                d1.SubItems.Add(ShortPath(path ?? "-"));
+                d1.SubItems.Add(snap.Path);
                 d1.SubItems.Add("");
                 d1.SubItems.Add("");
                 d1.SubItems.Add("");
                 _clientList.Items.Add(d1);
 
                 ListViewItem d2 = new ListViewItem("└  window");
-                d2.SubItems.Add(title.Length > 60
-                    ? title.Substring(0, 60) + "…" : title);
+                d2.SubItems.Add(snap.WindowTitle);
                 d2.SubItems.Add("");
                 d2.SubItems.Add("");
                 d2.SubItems.Add("");
                 _clientList.Items.Add(d2);
 
                 ListViewItem d3 = new ListViewItem("└  started");
-                d3.SubItems.Add(started == DateTime.MinValue
-                    ? "-" : started.ToString("dd MMM HH:mm:ss"));
+                d3.SubItems.Add(snap.Started);
                 d3.SubItems.Add("");
                 d3.SubItems.Add("");
                 d3.SubItems.Add("");
                 _clientList.Items.Add(d3);
             }
-
-            index++;
         }
 
         // Restore selection.
